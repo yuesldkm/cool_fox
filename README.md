@@ -26,6 +26,10 @@ This build unites the cutting-edge optimizations from leading PortWatch projects
 
 You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader model 6.6 and mesh shaders, Rust (1.98+), MSVC build tools, and your own legal Xbox Series dump of the game.
 
+### Download a Windows x64 build
+
+See [Windows package and launcher instructions](docs/windows-package.md) for the GitHub Actions artifact and setup.
+
 ### Build from Source
 
 ```powershell

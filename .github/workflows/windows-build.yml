@@ -1,0 +1,89 @@
+name: Windows x64 package
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Initialize MSVC and Windows SDK
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio x64 C++ build tools are missing' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          Get-Command cl.exe, link.exe
+          if (!$env:WindowsSdkDir -or !$env:WindowsSDKVersion) { throw 'Windows SDK is missing' }
+          foreach ($name in 'INCLUDE', 'LIB', 'LIBPATH') {
+            "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV
+          }
+          $env:Path -split ';' | Where-Object { $_ } | Select-Object -Unique | Add-Content $env:GITHUB_PATH
+      - name: Install pinned Rust
+        run: |
+          rustup toolchain install
+          rustc -vV
+          if (!(rustc -vV | Select-String '^host: x86_64-pc-windows-msvc$')) { throw 'Expected the Windows x64 MSVC Rust host' }
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release
+        run: cargo build --release --locked -p victory
+      - name: Create and smoke-test ZIP
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'victory-package'
+          New-Item -ItemType Directory -Path "$stage\target\release", "$stage\scripts" | Out-Null
+          Copy-Item target\release\victory.exe "$stage\target\release\"
+          Copy-Item scripts\play.ps1 "$stage\scripts\"
+          Copy-Item Play-VIctory.cmd, Play-VIctory-4GB.cmd, victory.example.toml, LICENSE, docs\windows-package.md $stage
+          git archive --format=zip --output="$stage\source.zip" HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Could not archive the matching source' }
+
+          $zip = "cool-fox-windows-x64-$($env:GITHUB_SHA.Substring(0, 12)).zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip
+          $smoke = Join-Path $env:RUNNER_TEMP 'VIctory extracted package'
+          Expand-Archive -LiteralPath $zip -DestinationPath $smoke
+          Push-Location $smoke
+          try {
+            $help = & .\target\release\victory.exe --help
+            if ($LASTEXITCODE -ne 0 -or ($help -join "`n") -notmatch '(?m)^Usage:') { throw 'CLI help failed' }
+            $help | Write-Output
+            $env:VICTORY_GAME_DIR = Join-Path $smoke 'missing title'
+            $env:VICTORY_CONFIG = (Resolve-Path .\victory.example.toml).Path
+            $config = & .\target\release\victory.exe config
+            if ($LASTEXITCODE -ne 0 -or ($config -join "`n") -notmatch [regex]::Escape($env:VICTORY_GAME_DIR)) {
+              throw 'CLI config failed to report the game directory override'
+            }
+            $config | Write-Output
+            $PSNativeCommandUseErrorActionPreference = $false
+            foreach ($launcher in '.\Play-VIctory.cmd', '.\Play-VIctory-4GB.cmd') {
+              $output = & $launcher 2>&1
+              if ($LASTEXITCODE -ne 2 -or ($output -join "`n") -notmatch 'Set VICTORY_GAME_DIR') {
+                throw "$launcher failed its missing-game-directory check"
+              }
+            }
+          } finally {
+            Pop-Location
+          }
+          exit 0
+      - name: Upload Windows ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: cool-fox-windows-x64
+          path: cool-fox-windows-x64-*.zip
+          if-no-files-found: error
+          compression-level: 0
+      - name: Run workspace tests
+        run: cargo test --workspace --locked --no-fail-fast
