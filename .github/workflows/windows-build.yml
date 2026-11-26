@@ -86,4 +86,30 @@ jobs:
           if-no-files-found: error
           compression-level: 0
       - name: Run workspace tests
-        run: cargo test --workspace --locked --no-fail-fast
+        id: workspace-tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:CARGO_TERM_COLOR = 'never'
+          $log = Join-Path $env:RUNNER_TEMP 'windows-workspace-tests.log'
+          cargo test --workspace --locked --no-fail-fast 2>&1 | Tee-Object -FilePath $log
+          $status = $LASTEXITCODE
+          $results = @(Select-String -Path $log -Pattern '^test result:|^error:|^error\[E[0-9]+\]:|^---- .+ stdout ----$|^thread .+panicked at')
+          $failed = @(Select-String -Path $log -Pattern '^test .+ \.\.\. FAILED$')
+          '### Windows workspace tests' >> $env:GITHUB_STEP_SUMMARY
+          "Cargo exit code: $status" >> $env:GITHUB_STEP_SUMMARY
+          if ($results.Count -or $failed.Count) {
+            '' >> $env:GITHUB_STEP_SUMMARY
+            '```text' >> $env:GITHUB_STEP_SUMMARY
+            $results.Line >> $env:GITHUB_STEP_SUMMARY
+            $failed.Line >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+          }
+          exit $status
+      - name: Upload workspace test log
+        if: ${{ always() && steps.workspace-tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-workspace-tests
+          path: ${{ runner.temp }}/windows-workspace-tests.log
+          if-no-files-found: error
