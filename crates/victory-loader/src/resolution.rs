@@ -38,6 +38,7 @@
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 
+#[cfg(windows)]
 use crate::frame_rate::Patched;
 
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
