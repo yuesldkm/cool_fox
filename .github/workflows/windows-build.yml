@@ -105,6 +105,13 @@ jobs:
             $failed.Line >> $env:GITHUB_STEP_SUMMARY
             '```' >> $env:GITHUB_STEP_SUMMARY
           }
+          if ($status -ne 0) {
+            $diagnostics = @($failed.Line) + @($results.Line | Where-Object { $_ -match 'FAILED|^error' })
+            foreach ($line in ($diagnostics | Where-Object { $_ } | Select-Object -First 8)) {
+              $escaped = $line.Replace('%', '%25')
+              Write-Output "::error title=Windows workspace test::$escaped"
+            }
+          }
           exit $status
       - name: Upload workspace test log
         if: ${{ always() && steps.workspace-tests.outcome != 'skipped' }}
