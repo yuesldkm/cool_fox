@@ -113,15 +113,22 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    host_shader(container)?;
+    host_shader(container, &blake3::hash(container).to_hex()[..16])?;
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+pub(crate) fn host_shader(container: &[u8], hash: &str) -> Result<HostShader, String> {
+    // These shaders each process a list of independent 8x4 screen tiles.
+    // The counts exceed the D3D12 limit on a host with 32-lane waves.
+    let with_base = victory_shader::emit::host_settings()[0] == 32
+        && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4");
+    let translate = move |c: &[u8]| {
+        let emit = if with_base { victory_shader::emit::translate_with_dispatch_base } else { victory_shader::emit::translate };
+        emit(c).map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),

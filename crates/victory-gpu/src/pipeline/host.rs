@@ -8,6 +8,7 @@
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
+use victory_shader::RootType;
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -439,6 +440,7 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    pub(crate) tile_dispatch: Option<ID3D12CommandSignature>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -687,6 +689,21 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let tile_dispatch = bound.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let base = RootType::Other(victory_shader::emit::USER_DISPATCH_GROUP_BASE);
+                let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?.index;
+                if std::env::var_os("VICTORY_DISPATCH_SPLIT").is_some_and(|v| v == "0") {
+                    return None;
+                }
+                match crate::indirect::tile_signature(&host.device, &root, param, word) {
+                    Ok(signature) => Some(signature),
+                    Err(error) => {
+                        tracing::warn!(%error, ?shaders, "host tile dispatch signature refused");
+                        None
+                    }
+                }
+            });
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
@@ -694,6 +711,7 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
+                tile_dispatch,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -747,6 +765,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
+                tile_dispatch: None,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -863,6 +882,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
+            tile_dispatch: None,
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),

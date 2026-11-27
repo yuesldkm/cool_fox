@@ -1356,7 +1356,7 @@ impl State {
             return memory.map_or(0, |m| m.base);
         }
         // All of every group, unless the dispatch says otherwise.
-        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
+        if matches!(kind, victory_shader::emit::USER_DISPATCH_THREADS_X | victory_shader::emit::USER_DISPATCH_GROUP_BASE) {
             return 0;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
@@ -4330,9 +4330,10 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
+        // The lighting list supplies one argument and no record count. Its
+        // replacement contains its own GPU-generated command count.
+        let split_tiles = kind == DISPATCH && max == 1 && count.is_none() && p.tile_dispatch.is_some();
+        let Some(signature) = (if split_tiles { p.tile_dispatch.clone() } else { host_signature(kind, stride) })
         else {
             why("no host signature");
             return false;
@@ -4342,7 +4343,7 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if !split_tiles && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -4408,7 +4409,9 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
-                let bounded = if windowed && records > 1 {
+                let bounded = if split_tiles {
+                    crate::indirect::bound_tile_dispatch(list, (&args.buffer, offset), stride)
+                } else if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
@@ -4451,16 +4454,27 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        let (max_commands, count_buffer, count_offset) = if split_tiles {
+            static RUNS: AtomicU64 = AtomicU64::new(0);
+            let n = RUNS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(target: "victory_gpu::tile_dispatch", pipeline = p.name,
+                    frame = crate::frame::current(), dispatches = n, "using the bounded tile-list dispatch path");
+            }
+            (crate::indirect::TILE_COMMANDS, Some(&bounded), crate::indirect::TILE_COUNT_OFFSET)
+        } else {
+            (max, counter.as_ref().map(|(s, _)| &s.buffer), counter.as_ref().map_or(0, |(s, at)| s.offset(*at)))
+        };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
-                max,
+                max_commands,
                 &bounded,
                 at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                count_buffer,
+                count_offset,
             )
         };
         if kind == MESH {

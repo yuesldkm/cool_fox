@@ -1742,6 +1742,9 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// Indirect records that ran empty for want of their list's budget, and the
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Extra lighting tile groups completed by indirect continuation commands.
+static TILE_TAIL_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const INDIRECT_NOTES_WORDS: usize = 6;
 
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
@@ -7063,7 +7066,11 @@ impl HostList {
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                let tail = words.add(5).read_volatile();
+                if tail != 0 {
+                    TILE_TAIL_GROUPS.fetch_add(u64::from(tail), Ordering::Relaxed);
+                }
+                for k in 0..INDIRECT_NOTES_WORDS {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -7098,8 +7105,8 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
+        let zeros: [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; INDIRECT_NOTES_WORDS] = std::array::from_fn(|word| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: at + word as u64 * 4,
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
@@ -7139,7 +7146,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, (INDIRECT_NOTES_WORDS as u64 - 1) * 4);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,

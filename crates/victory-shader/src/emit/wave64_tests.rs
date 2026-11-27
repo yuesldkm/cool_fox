@@ -738,6 +738,39 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
 }
 
 #[test]
+fn a_split_dispatch_adds_its_base_to_the_guest_x_group() {
+    let mut native = native_of(&[
+        0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 5 << 8, // buffer_store_dword v5, off, s[8:11], 0
+    ], false, 32);
+    let StageIo::Cs(cs) = &mut native.io else { unreachable!() };
+    cs.rsrc2 |= 1 << 7; // Hardware X group id in s5, before the setup reuses it.
+    native.code.splice(..0, 0x7E0A_0205u32.to_le_bytes()); // v_mov_b32 v5, s5
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let plain = lowered(&native, &p, &HashSet::new()).unwrap();
+    let group_base = RootType::Other(super::USER_DISPATCH_GROUP_BASE);
+    assert!(plain.user_data.iter().all(|u| u.root != group_base));
+    let shader = lower::with_dispatch_base(|| lowered(&native, &p, &HashSet::new())).unwrap();
+    let base = shader.user_data.iter().find(|u| u.root == group_base).unwrap();
+    assert_ne!(plain.dxil, shader.dxil);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else { return };
+    let (root, pso) = host.compute_pipeline(&shader).expect("split dispatch shader pipeline");
+    for value in [0, 65_535] {
+        let mut constants = vec![0; shader.user_data_dwords() as usize];
+        constants[base.index as usize] = value;
+        let output = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(constants))],
+            views: &[View::RawUav(1)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).unwrap();
+        assert_eq!(output[0][0], value);
+    }
+}
+
+#[test]
 fn a_backward_permute_reads_within_the_lanes_half() {
     // Every lane names t ^ 33, in the other half, and must read t ^ 1.
     let native = native_of(&[

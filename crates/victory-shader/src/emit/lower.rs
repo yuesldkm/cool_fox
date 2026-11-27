@@ -1177,6 +1177,7 @@ thread_local! {
     /// Whether first halves of interpolations are evaluated as the pair
     /// they start ([`with_first_half_pairs`]).
     static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DISPATCH_BASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `translate` with first halves of interpolations evaluated as the
@@ -1187,6 +1188,17 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     let result = translate();
     FIRST_HALF_PAIRS.set(before);
     result
+}
+
+pub(super) fn with_dispatch_base<R>(translate: impl FnOnce() -> R) -> R {
+    DISPATCH_BASE.with(|enabled| {
+        struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(enabled, enabled.replace(true));
+        translate()
+    })
 }
 
 pub(super) fn host_max_wave() -> u32 {
@@ -2660,11 +2672,16 @@ impl<'a> Lower<'a> {
 
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
-        let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
-        Val::I32(
-            self.s
-                .op(entry, name, Attr::ReadNone, self.s.t.i32, opcode, &[c]),
-        )
+        let entry = self.s.entry;
+        let component = self.s.m.i32(u32::from(c));
+        let id = self.s.op(entry, name, Attr::ReadNone, self.s.t.i32, opcode, &[component]);
+        // dx.op.groupId is the console's group input; its thread id in a
+        // group, and the Y and Z group numbers, are already correct.
+        if opcode == 94 && c == 0 && self.x.native.stage == HwStage::Cs && DISPATCH_BASE.get() {
+            let base = self.host_word(RootType::Other(super::shader::USER_DISPATCH_GROUP_BASE), 0, 0);
+            return Val::I32(self.s.m.bin(entry, Bin::Add, id, base));
+        }
+        Val::I32(id)
     }
 
     fn find_input(&self, row: u8, channel: u8) -> Option<(usize, u8)> {

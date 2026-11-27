@@ -50,7 +50,8 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 1: the records are a
     // window clamped ahead of their draws: one that asks for more than can
-    // run is left empty and costs nothing.
+    // run is left empty and costs nothing. Bit 2: one screen-tile dispatch
+    // becomes host commands with contiguous logical group IDs.
     uint has_count;
     uint count_offset;
 };
@@ -60,13 +61,14 @@ ByteAddressBuffer count_buf : register(t1);
 RWStructuredBuffer<uint> dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty. In words: 0 the budget, 1-4 diagnostics (the old
-// bytes 4, 8, 12, 16).
+// bytes 4, 8, 12, 16), 5 the tile groups in continuation commands.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
-static const uint GROUPS = 1u << 20;
+static const uint GROUPS = TILE_GROUPS;
+static const uint HOST_GROUPS_X = 65535u;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -82,6 +84,7 @@ groupshared uint all_asked;
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     bool ahead = (has_count & 2u) != 0;
+    bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
@@ -118,8 +121,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
-        // Up to WIDEST groups in x run as asked (`widest`).
-        g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        if (split) {
+            // The tiled lighting programs walk independent one-dimensional
+            // lists. Preserve the entire list within the work limit.
+            uint limit_x = g.y == 1u && g.z == 1u && g.x <= GROUPS ? GROUPS : HOST_GROUPS_X;
+            g = min(g, uint3(limit_x, HOST_GROUPS_X, HOST_GROUPS_X));
+        } else {
+            // Up to WIDEST groups in x run as asked (`widest`).
+            g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        }
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
@@ -221,6 +231,24 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         for (uint off = 8; off < stride; off += 4) {
             dst_args[dst_at + off / 4] = src_args.Load(src_at + off);
         }
+    } else if (split) {
+        // Each command is [group base, X, Y, Z], followed by the number
+        // of commands to execute. All pieces are charged as one record.
+        uint commands = 0;
+        if (!over && groups.x != 0 && groups.y != 0 && groups.z != 0) {
+            for (uint base_x = 0; base_x < groups.x; base_x += HOST_GROUPS_X) {
+                uint at = 4 * commands++;
+                dst_args[at] = base_x;
+                dst_args[at + 1] = min(groups.x - base_x, HOST_GROUPS_X);
+                dst_args[at + 2] = groups.y;
+                dst_args[at + 3] = groups.z;
+            }
+            if (groups.x > HOST_GROUPS_X) {
+                uint previous;
+                InterlockedAdd(budget[5], groups.x - HOST_GROUPS_X, previous);
+            }
+        }
+        dst_args[4 * TILE_COMMANDS] = commands;
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
@@ -310,7 +338,8 @@ fn rest() -> u32 {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let batched = source == batch::SOURCE;
     let root = root_signature(device, batched)?;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n#define TILE_GROUPS {TILE_GROUPS}u\n#define TILE_COMMANDS {TILE_COMMANDS}u\n{source}",
+        widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -469,7 +498,65 @@ pub(crate) fn bound(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, count, spec, ClampMode::Immediate).then_some(dst)
+}
+
+const TILE_STRIDE: u32 = 16;
+const TILE_GROUPS: u32 = 1 << 20;
+pub(crate) const TILE_COMMANDS: u32 = TILE_GROUPS.div_ceil(65_535);
+pub(crate) const TILE_COUNT_OFFSET: u64 = TILE_COMMANDS as u64 * TILE_STRIDE as u64;
+
+/// Repackages one tile-list dispatch into legal commands without reading the
+/// title's GPU-generated count back to the CPU.
+pub(crate) fn bound_tile_dispatch(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    stride: u32,
+) -> Option<ID3D12Resource> {
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(TILE_COUNT_OFFSET + 4)?);
+    clamp_into(list, c, &dst, budget, src, None, (2, stride, 1), ClampMode::SplitTiles).then_some(dst)
+}
+
+/// One root constant (the first logical X group) and one dispatch per
+/// record, matching the scratch layout made by the tile clamp.
+pub(crate) fn tile_signature(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    param: u32,
+    word: u32,
+) -> windows::core::Result<ID3D12CommandSignature> {
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: param,
+                    DestOffsetIn32BitValues: word,
+                    Num32BitValuesToSet: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: TILE_STRIDE,
+        NumArgumentDescs: args.len() as u32,
+        pArgumentDescs: args.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature = None;
+    // SAFETY: the description, its arguments, the root and the output live
+    // through the call. The caller obtained the parameter from this root.
+    unsafe { device.CreateCommandSignature(&desc, root, &mut signature)? };
+    signature.ok_or_else(windows::core::Error::empty)
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum ClampMode {
+    Immediate = 0,
+    Ahead = 2,
+    SplitTiles = 4,
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -489,7 +576,7 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, None, spec, ClampMode::Ahead).then_some(dst)
 }
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
@@ -504,10 +591,10 @@ fn clamp_into(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
-    ahead: bool,
+    mode: ClampMode,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, mode);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -516,9 +603,8 @@ fn clamp_into(
 
 /// Records the clamp into `dst`, which is in state `before` (common, or
 /// indirect arguments after an earlier clamp into it), and leaves `dst` in
-/// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
-/// their draws ([`bound_ahead`]). False, with nothing recorded, if the
-/// layout or the addresses do not fit the clamp.
+/// `INDIRECT_ARGUMENT`. False, with nothing recorded, if the layout or
+/// the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
@@ -528,7 +614,7 @@ fn record_clamp_as(
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
-    ahead: bool,
+    mode: ClampMode,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -573,7 +659,7 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    let constants = [kind, stride, records, args_offset, has_count | mode as u32, count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -2246,7 +2332,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (&src_buf, ARGS_OFFSET as u64),
             Some((&count_buf, COUNT_OFFSET_1 as u64)),
             (KIND_DISPATCH, STRIDE, MAX),
-            false,
+            ClampMode::Immediate,
         ));
         // SAFETY: open command list, valid worker PSO/root and buffers.
         unsafe {
@@ -2293,7 +2379,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (&src_buf, ARGS_OFFSET as u64),
             Some((&count_buf, COUNT_OFFSET_2 as u64)),
             (KIND_DISPATCH, STRIDE, MAX),
-            false,
+            ClampMode::Immediate,
         ));
         // SAFETY: open command list, valid worker PSO/root and buffers.
         unsafe {
@@ -2410,7 +2496,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 (&src_buf, 0),
                 None,
                 (KIND_MESH, STRIDE, RECORDS),
-                ahead,
+                if ahead { ClampMode::Ahead } else { ClampMode::Immediate },
             ));
             // SAFETY: an open list; the scratch buffer, which the clamp left
             // readable as arguments, is copied for the check.
@@ -2494,7 +2580,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (&src_buf, 0),
             None,
             (KIND_INDEXED, STRIDE, RECORDS),
-            false,
+            ClampMode::Immediate,
         ));
 
         // SAFETY: open command list; copy clamped scratch buffer (left
@@ -2705,7 +2791,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (&src_buf, 0),
             None,
             (KIND_DRAW, STRIDE, counts.len() as u32),
-            false,
+            ClampMode::Immediate,
         ));
         // SAFETY: an open list; the clamped records are copied for the check.
         unsafe {
@@ -2885,7 +2971,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 (src, 0),
                 None,
                 (KIND_DISPATCH, STEP, groups.len() as u32),
-                true,
+                ClampMode::Ahead,
             ));
             state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
             // SAFETY: an open list; the worker's root signature and
@@ -3027,6 +3113,69 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         sig.unwrap()
     }
 
+    #[test]
+    fn warp_split_tile_dispatch_runs_each_logical_group_and_charges_both_pieces() {
+        const CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=1,b0),UAV(u0)"
+cbuffer Offset : register(b0) { uint base_x; };
+RWByteAddressBuffer seen : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 group : SV_GroupID) {
+    uint unused;
+    seen.InterlockedAdd(4 * (base_x + group.x), 1, unused);
+}
+"#;
+        let Some(mut gpu) = WarpHarness::new() else { return };
+        let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
+        let signature = tile_signature(&gpu.device, &worker.root, 0, 0).expect("tile command signature");
+        for (asked, starting_cost, expected) in [
+            (0u32, 0u32, 0u32),
+            (65_535, 0, 65_535),
+            (65_536, 0, 65_536),
+            (115_200, 0, 115_200),
+            (259_200, 0, 259_200),
+            // Whole logical dispatch or nothing, even if its first piece fits.
+            (65_536, (1 << 27) - 65_535 * 64, 0),
+        ] {
+            let (src, src_ptr, _) = gpu.shared_buffer(64);
+            let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+            let size = u64::from(asked + 1) * 4;
+            let seen = gpu.default_uav(size);
+            let (back, back_ptr, _) = gpu.shared_buffer(size);
+            let dst = gpu.default_uav(TILE_COUNT_OFFSET + 4);
+            // SAFETY: open list, new buffers, and a root signature and
+            // command signature whose first argument is the same constant.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                budget_ptr.cast::<u32>().write_volatile(starting_cost);
+                src_ptr.cast::<[u32; 3]>().write_volatile([asked, 1, 1]);
+                assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON),
+                    budget_gpu, (&src, 0), None, (2, 12, 1), ClampMode::SplitTiles));
+                gpu.list.SetComputeRootSignature(&worker.root);
+                gpu.list.SetPipelineState(&worker.pso);
+                gpu.list.SetComputeRoot32BitConstant(0, 0, 0);
+                gpu.list.SetComputeRootUnorderedAccessView(1, seen.GetGPUVirtualAddress());
+                gpu.list.ExecuteIndirect(&signature, TILE_COMMANDS, &dst, 0, &dst, TILE_COUNT_OFFSET);
+                gpu.list.ResourceBarrier(&[uav_barrier()]);
+                // ExecuteIndirect resets the constant even after the tail.
+                gpu.list.Dispatch(1, 1, 1);
+                gpu.list.ResourceBarrier(&[transition(&seen,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                gpu.list.CopyBufferRegion(&back, 0, &seen, 0, size);
+            }
+            gpu.submit_and_wait();
+            let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
+            assert_eq!(word(0), 1 + u32::from(expected != 0), "asked for {asked}");
+            assert_eq!((1..asked as usize + 1).find(|&i| word(i) != u32::from(i < expected as usize)), None,
+                "each logical group runs exactly once, asked for {asked}");
+            let charged = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+            assert_eq!(charged, starting_cost + expected * 64, "asked for {asked}");
+            let continued = unsafe { budget_ptr.cast::<u32>().add(5).read_volatile() };
+            assert_eq!(continued, expected.saturating_sub(65_535), "asked for {asked}");
+        }
+    }
+
     /// An AMD card runs every group of an indirect dispatch of more than
     /// 65,535, each under its own number: the title's tile lists
     /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
@@ -3076,7 +3225,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
-                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), ClampMode::Immediate));
                     }
                     gpu.list.SetComputeRootSignature(&worker.root);
                     gpu.list.SetPipelineState(&worker.pso);
@@ -3195,7 +3344,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         (&src, offset),
                         None,
                         (*kind, stride, 1),
-                        false,
+                        ClampMode::Immediate,
                     ));
                 }
                 // SAFETY: an open list; the records are readable as arguments.
@@ -3366,7 +3515,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let mut table = batch::Table::default();
                 for i in 0..EXECUTIONS {
                     if run == 0 {
-                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), ClampMode::Immediate));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
                         batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);

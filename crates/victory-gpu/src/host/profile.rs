@@ -133,6 +133,7 @@ impl Frames {
             gpu_samples = gpu.as_ref().map(|s| s.submissions),
             gpu_pending = gpu.as_ref().map(|s| s.pending),
             gpu_missed = gpu.as_ref().map(|s| s.missed),
+            tile_tail_groups = super::TILE_TAIL_GROUPS.swap(0, Relaxed),
             draws,
             dispatches,
             shader_hits,
