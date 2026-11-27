@@ -69,7 +69,7 @@ try {
     if (!$env:VICTORY_GAME_DIR) { Set-SessionVariable 'VICTORY_GAME_DIR' (Join-Path $package '..\GTA6.Xbox.v1.0.2.1') }
     Set-SessionVariable 'VICTORY_CACHE_DIR' $cache
     Set-SessionVariable 'VICTORY_FRAME_PROFILE' '1'
-    Set-SessionVariable 'VICTORY_LOG' 'warn,victory_gpu::cache_audit=info,victory_gpu::pipeline=info,victory_gpu::frame_profile=info,victory_gpu::bake_sources=info,victory_gpu::tile_dispatch=info'
+    Set-SessionVariable 'VICTORY_LOG' 'warn,victory_gpu::cache_audit=info,victory_gpu::pipeline=info,victory_gpu::frame_profile=info,victory_gpu::bake_sources=info,victory_gpu::tile_dispatch=info,victory_gpu::ambient=info'
     if ($DrawTrace) {
         Set-SessionVariable 'VICTORY_DIAGNOSTICS_EXE' '1'
         Set-SessionVariable 'VICTORY_DRAW_TRACE_DIR' (Join-Path $logDir "$RunId-$tag-draws")

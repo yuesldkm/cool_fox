@@ -3208,6 +3208,8 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why(format!("dispatch {} reason=resource_binding_failed", p.name));
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -3243,12 +3245,17 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
-            && self.ambient(list, p, role)
-        {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+            let enabled = crate::ambient::on();
+            let applied = enabled && self.ambient(list, p, role);
+            #[cfg(feature = "diagnostics")]
+            crate::capture::op(std::ptr::from_ref(list) as usize, || {
+                format!("ambient {} role={role:?} enabled={enabled} applied={applied}", p.name)
+            });
+            if applied {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
     }
 
@@ -3301,7 +3308,12 @@ impl State {
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
-            once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            once!(
+                ?role,
+                image = ?(of.Width, of.Height, of.DepthOrArraySize, of.Format.0),
+                input = ?(seen.Width, seen.Height, seen.DepthOrArraySize, seen.Format.0),
+                "ambient fallback rejected the image layout"
+            );
             return false;
         }
         crate::ambient::after(list, role, &Views {
