@@ -51,7 +51,8 @@ jobs:
           Copy-Item target\diag\victory.exe "$stage\target\diag\"
           Copy-Item scripts\play.ps1 "$stage\scripts\"
           Copy-Item Play-VIctory.cmd, Play-VIctory-4GB.cmd, victory.example.toml, LICENSE, docs\windows-package.md $stage
-          Copy-Item docs\frame-and-shadow-update.md "$stage\CHANGELOG.md"
+          Copy-Item docs\rendering-update.md, docs\frame-and-shadow-update.md $stage
+          Copy-Item docs\material-and-shadow-update.md "$stage\CHANGELOG.md"
           $commit = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could not read the build commit' }
           Set-Content -Path "$stage\BUILD-COMMIT.txt" -Value $commit -Encoding ascii
@@ -80,7 +81,7 @@ jobs:
             $config | Write-Output
             $PSNativeCommandUseErrorActionPreference = $false
             foreach ($launcher in '.\Play-VIctory.cmd', '.\Play-VIctory-4GB.cmd') {
-              $output = & $launcher 2>&1
+              $output = & cmd.exe /d /c "$launcher 2>&1"
               if ($LASTEXITCODE -ne 2 -or ($output -join "`n") -notmatch 'Set VICTORY_GAME_DIR') {
                 throw "$launcher failed its missing-game-directory check"
               }
