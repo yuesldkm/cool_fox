@@ -568,11 +568,10 @@ pub(crate) struct Spans {
 /// When a view the title writes makes an older view of other memory stale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Rule {
-    /// When it starts where the older one starts: at the same address
-    /// with another length, or within the older one's first [`HEAD`]
-    /// bytes (or the older within its own). No two textures share the
-    /// block of their smallest levels. A view that only reaches into the
-    /// address range of an older texture's larger levels says nothing.
+    /// When the textures' heads overlap. Each head is at most [`HEAD`]
+    /// bytes and ends at the end of the texture if it is smaller.
+    /// A view that only reaches into the address range of another
+    /// texture's larger levels says nothing.
     #[default]
     Start,
     /// Whenever their spans at full size overlap (the rule until run
@@ -586,9 +585,7 @@ pub(crate) enum Rule {
 }
 
 /// The first bytes of a placed texture that are its own under
-/// [`Rule::Start`]: the 4 KiB block its smallest levels share. (Of 129
-/// pairs of overlapping neighbours in the listings of runs 188 and 189,
-/// none starts closer than 0x2000 to the one before it.)
+/// [`Rule::Start`]: at most the 4 KiB block its smallest levels share.
 const HEAD: u64 = 4096;
 
 impl Spans {
@@ -636,8 +633,8 @@ impl Spans {
         let clashing: Vec<u64> = match rule {
             Rule::Start => self
                 .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
+                .range(start.saturating_sub(HEAD - 1)..end.min(start.saturating_add(HEAD)))
+                .filter_map(|(&at, &(old_end, _))| (old_end > start).then_some(at))
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
@@ -667,6 +664,7 @@ impl Spans {
                 }
                 for slot in slots {
                     self.by_slot.remove(&slot);
+                    self.first.remove(&slot);
                     stale.push(slot);
                 }
             }
@@ -695,7 +693,11 @@ impl Spans {
     /// The first span that starts inside `[start, end)` past the first
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
-        self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+        let head_end = start.saturating_add(HEAD);
+        if head_end >= end {
+            return None;
+        }
+        self.by_start.range(head_end..end).next().map(|(at, _)| *at)
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -985,28 +987,45 @@ impl TextureQueue {
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        let mut again: Vec<(u64, u32, u64)> = Vec::new();
-        let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
+        if max == 0 {
+            return Vec::new();
+        }
+        let mut again = Vec::new();
+        let mut fresh = Vec::new();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
             let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
-            class.push((w.written, index, w.write));
+            class.push((index, w.write));
         }
-        // By the number of the write, counted over the run.
-        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        // The write numbers are unique. Sort only the retries we can use
+        // and the two ends of the fresh queue that the pass will visit.
+        let newest_first = |a: &(u32, u64), b: &(u32, u64)| b.1.cmp(&a.1);
+        if again.len() > max {
+            again.select_nth_unstable_by(max, newest_first);
+            again.truncate(max);
+        }
         again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
-            }
+        let take = (max - again.len()).min(fresh.len());
+        if take == 0 {
+            return again;
         }
-        order.truncate(max);
-        order
+        let new_count = take.div_ceil(2);
+        if new_count < fresh.len() {
+            fresh.select_nth_unstable_by(new_count, newest_first);
+        }
+        let (newest, rest) = fresh.split_at_mut(new_count);
+        newest.sort_unstable_by(newest_first);
+        let oldest_at = rest.len() - take / 2;
+        if oldest_at > 0 && oldest_at < rest.len() {
+            rest.select_nth_unstable_by(oldest_at, newest_first);
+        }
+        let oldest = &mut rest[oldest_at..];
+        oldest.sort_unstable_by(|a, b| newest_first(b, a));
+        again.reserve(take);
+        for (position, &entry) in newest.iter().enumerate() {
+            again.push(entry);
+            again.extend(oldest.get(position).copied());
+        }
+        again
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -1550,7 +1569,13 @@ impl HostHeap {
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
-                tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
+                tracing::warn!(
+                    requested_title_slots = count,
+                    backed_title_slots = null - extra,
+                    host_slots = size,
+                    dynamic_slots = extra,
+                    "host view heap capped; title slots past the backed range cannot be indexed directly"
+                );
                 null - extra
             };
             match make(size) {
@@ -4323,14 +4348,10 @@ fn make_twinned(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
-                // Levels on demand (`crate::tiles`): a texture made level by
-                // level is shown from the first level that is the title's
-                // and has memory, if the title's view starts before it (a
-                // level without memory reads zeros: a black texture). The
-                // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
+                // Expose only initialized resident mips when a streaming
+                // texture may have holes after its first available level.
+                let resident = copy.tiled.as_ref().map_or(0, crate::tiles::Tiled::shown_levels);
+                if resident != 0 {
                     // SAFETY: a live resource.
                     let own = unsafe { texture.GetDesc() };
                     // The texture's own view (the title gave none): all of it.
@@ -4347,7 +4368,7 @@ fn make_twinned(
                             },
                         },
                     };
-                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                    crate::tiles::show_resident(desc.get_or_insert(whole), resident, u32::from(own.MipLevels));
                 }
                 if copy.base > 0
                     && let Some(desc) = &mut desc
@@ -5460,6 +5481,33 @@ mod tests {
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
     }
 
+    #[test]
+    fn bounded_texture_queue_matches_full_order() {
+        for retry_every in [1, 2, 17] {
+            let mut q = TextureQueue::default();
+            for n in 0..257 {
+                let slot = (n * 31) % 257;
+                q.written(slot, 0, u64::from(n % 3), false);
+                q.slots.get_mut(&slot).unwrap().looks = u8::from(n % retry_every == 0);
+            }
+            for frame in 0..=2 {
+                let (mut retry, mut fresh): (Vec<_>, Vec<_>) =
+                    q.slots.iter().filter(|(_, w)| w.due <= frame).partition(|(_, w)| w.looks > 0);
+                retry.sort_unstable_by_key(|(_, w)| std::cmp::Reverse(w.write));
+                fresh.sort_unstable_by_key(|(_, w)| std::cmp::Reverse(w.write));
+                let mut expected: Vec<_> = retry.into_iter().map(|(&slot, w)| (slot, w.write)).collect();
+                let mut fresh = fresh.into_iter().map(|(&slot, w)| (slot, w.write));
+                while let Some(entry) = fresh.next() {
+                    expected.push(entry);
+                    expected.extend(fresh.next_back());
+                }
+                for limit in [0, 1, 2, 3, 16, 63, 128, 255, 257, usize::MAX] {
+                    assert_eq!(q.due(frame, limit), expected[..limit.min(expected.len())]);
+                }
+            }
+        }
+    }
+
     /// Slots held back for lack of room on the card are not handed out
     /// until their frame, keep their place, are not counted as waiting
     /// for their memory, and all come back at once when the card has room;
@@ -5515,6 +5563,28 @@ mod tests {
         // A draw makes a slot of the second texture: it is one of them.
         assert!(spans.note(9, b, b + 0x2c000, false).is_empty());
         assert_eq!(spans.by_slot.get(&9), Some(&b));
+    }
+
+    #[test]
+    fn adjacent_small_texture_heads_stay_in_either_write_order() {
+        let first = 0x10100;
+        let second = 0x10200;
+        let end = 0x10400;
+        for reverse in [false, true] {
+            let mut spans = Spans::default();
+            let mut writes = [(1, first, second), (2, second, end)];
+            if reverse {
+                writes.reverse();
+            }
+            for (slot, start, end) in writes {
+                assert!(spans.note(slot, start, end, true).is_empty());
+            }
+            assert_eq!(spans.slots_in(first, end), [1, 2]);
+            assert_eq!(spans.slots_holding(second, end), [2]);
+            assert_eq!(spans.next_start(first, second), None);
+            // A new head crossing both spans replaces both views.
+            assert_eq!(spans.note(3, second - 0x40, second + 0x40, true), [1, 2]);
+        }
     }
 
     /// A texture written where another starts replaces it: at the same

@@ -350,10 +350,9 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
 /// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// pipeline. The descriptions appear to contain loose register/code/
+/// metadata parts, as identified in victory-leafy 96fa23ba. Report their
+/// sizes without logging shader or register bytes.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -369,31 +368,29 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
+    if (calls <= 4 || calls.is_power_of_two()) && tracing::enabled!(tracing::Level::WARN) {
+        let (kind, parts) = if SLOT == 0x218 { ("compute", 4) } else { ("graphics", 6) };
         #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
+        let part_sizes = {
+            let mut bytes = [0u8; (1 + 2 * 6) * 8];
+            let description = &mut bytes[..(1 + 2 * parts) * 8];
+            (!desc.is_null() && crate::host::read_into(desc, description)).then(|| {
+                // Root signature pointer, then (pointer, byte count) pairs.
+                description[8..].as_chunks::<16>().0.iter().map(|pair| {
+                    u64::from_le_bytes(pair[8..].try_into().unwrap())
+                }).collect::<Vec<_>>()
             })
         };
         #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
+        let part_sizes = None::<Vec<u64>>;
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
+            kind,
             calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            frame = crate::frame::current(),
+            expected_parts = parts,
+            ?part_sizes,
+            "unsupported loose pipeline creation request"
         );
     }
     E_NOTIMPL

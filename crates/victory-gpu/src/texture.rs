@@ -1363,14 +1363,14 @@ impl Staging {
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
-                if last.hash == Some(hash) {
-                    return false;
-                }
-                last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
+                // The all-zero partial read leaves the current staging
+                // contents alone. Only remember bytes that were detiled;
+                // a later complete zero-filled texture must still upload.
+                if last.hash == Some(hash) || read.iter().all(|&b| b == 0) {
                     return false;
                 }
                 self.detile(read);
+                last.hash = Some(hash);
                 true
             });
             #[cfg(feature = "diagnostics")]

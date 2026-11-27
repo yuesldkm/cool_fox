@@ -139,6 +139,24 @@ const POPS_PACKER: u16 = 25;
 /// The operand `src_pops_exiting_wave_id`.
 const POPS_EXITING: u8 = 239;
 
+/// First dword needed by a program's embedded constant table. Computed
+/// addresses refer to constants after the instructions. A fixed reference
+/// into the prefix still requires that prefix to be kept.
+fn code_table_start(p: &Program, addresses: &[crate::resource::Address], lowest: u32) -> u32 {
+    let code_end = p
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .map(|inst| inst.machine.offset + 4 * inst.machine.words.len())
+        .max()
+        .unwrap_or(0) as u32;
+    if addresses.iter().any(|a| a.dynamic.is_none() && a.offset < code_end) {
+        lowest
+    } else {
+        lowest.max(code_end & !3)
+    }
+}
+
 /// The instructions inside a pixel program's ordered section
 /// (primitive-ordered pixel shading, which the console compiler makes of
 /// rasterizer ordered views): from the write of `POPS_PACKER`, along every
@@ -1753,7 +1771,7 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
-                let first = self
+                let addresses: Vec<_> = self
                     .x
                     .res
                     .scalar
@@ -1766,9 +1784,9 @@ impl<'a> Lower<'a> {
                         })
                     }))
                     .filter(|a| a.param == CODE)
-                    .map(|a| a.offset & !3)
-                    .min()
-                    .ok_or("a code table")?;
+                    .collect();
+                let lowest = addresses.iter().map(|a| a.offset & !3).min().ok_or("a code table")?;
+                let first = code_table_start(self.x.p, &addresses, lowest);
                 let code = &self.x.native.code;
                 let words: Vec<u32> = code
                     .get(first as usize..)
@@ -2492,8 +2510,12 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
-                    // No wave overlaps this one (see `ordered_section`).
-                    None if self.pops_collision(v) => Val::I32(self.s.m.i32(0)),
+                    // ROVs order the actual accesses. With overlap bit 31
+                    // clear, wave ID 1 (bits 16..25) and collision ID 0
+                    // make wave_id + ~collision_id zero. If an empty EXEC
+                    // falls into the wait, it can then exit against the
+                    // synthetic exiting wave ID of zero.
+                    None if self.pops_collision(v) => Val::I32(self.s.m.i32(1 << 16)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -12842,6 +12864,76 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn a_pops_wait_can_exit_with_empty_exec() {
+        use super::{Lower, Val};
+        use crate::ir::Reg;
+
+        for ordered in [true, false] {
+            let words = [
+                0x9390_FF12, 0x0002_001Cu32, // packer from s18
+                0x9391_FF12, 0x000A_0000,    // collision ID from s18
+                0x9394_FF12, 0x000A_0010,    // wave ID from s18
+                if ordered { 0xB990_1019 } else { 0xBF80_0000 },
+                0xBF90_0007, // end ordered section
+                S_ENDPGM,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, false, 8).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let parts = Parts {
+                native: &native, p: &p, st: &st, res: &res, io: &io,
+                inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+            };
+            let bad = Default::default();
+            let mut lower = Lower::new(&parts, &bad);
+            assert!(lower.inputs().is_ok());
+            let (_, value) = p.inputs.iter().find(|(reg, _)| *reg == Reg::S(18)).unwrap();
+            if ordered {
+                let Val::I32(seed) = lower.vals[value] else { panic!("missing POPS wave ID") };
+                let seed = lower.s.m.int_value(seed).unwrap() as u32;
+                let collision = seed & 0x3ff;
+                let wave = (seed >> 16) & 0x3ff;
+                assert_eq!(seed >> 31, 0);
+                // The guest compares the relative wave ID with the
+                // exiting ID (zero) made relative to the same collision.
+                assert!(wave.wrapping_add(!collision) < !collision);
+            } else {
+                assert!(matches!(lower.vals[value], Val::Missing("a hardware SGPR input")));
+            }
+        }
+    }
+
+    #[test]
+    fn computed_code_table_loads_exclude_instructions() {
+        let words = [0xBF80_0000, S_ENDPGM, 1, 2, 3, 4];
+        let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).unwrap();
+        let address = |offset, dynamic| resource::Address { param: resource::CODE, offset, dynamic };
+        let computed = address(0, Some(ir::Value(0)));
+        let fixed_after = address(12, None);
+        let fixed_inside = address(4, None);
+        assert_eq!(super::code_table_start(&p, &[computed], 0), 8);
+        assert_eq!(super::code_table_start(&p, &[computed, fixed_after], 0), 8);
+        assert_eq!(super::code_table_start(&p, &[computed, fixed_inside], 0), 0);
+        assert_eq!(super::code_table_start(&p, &[fixed_after], 12), 12);
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {

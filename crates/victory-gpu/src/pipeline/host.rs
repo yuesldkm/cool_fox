@@ -150,7 +150,63 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+pub(crate) type TargetFormats = [DXGI_FORMAT; 8];
+
 impl GraphicsState {
+    pub(super) fn color_formats(&self) -> TargetFormats {
+        let mut formats = self.targets.RTFormats;
+        let count = (self.targets.NumRenderTargets as usize).min(formats.len());
+        formats[count..].fill(DXGI_FORMAT_UNKNOWN);
+        formats
+    }
+
+    /// Float and normalized targets share the floating-point shader export
+    /// type. A different bound target in this class needs a matching PSO on
+    /// D3D12. Integer exports need their own DXIL typing and stay as declared.
+    pub(super) fn color_formats_for(&self, bound: &TargetFormats) -> TargetFormats {
+        let mut formats = self.color_formats();
+        for (format, &actual) in formats.iter_mut().zip(bound) {
+            if *format != DXGI_FORMAT_UNKNOWN && actual != DXGI_FORMAT_UNKNOWN
+                && !integer_format(*format) && !integer_format(actual)
+            {
+                *format = actual;
+            }
+        }
+        formats
+    }
+
+    /// Clone the graphics state for alternate color targets. The input
+    /// elements in the clone point at its own semantic strings.
+    pub(super) fn with_color_formats(&self, formats: TargetFormats) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(element, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*element
+            })
+            .collect();
+        let mut targets = self.targets;
+        let count = (targets.NumRenderTargets as usize).min(formats.len());
+        targets.RTFormats[..count].copy_from_slice(&formats[..count]);
+        Self {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
@@ -1206,9 +1262,33 @@ mod tests {
         assert_eq!(host_blend(&blending(false), &t), blending(false));
     }
 
+    #[test]
+    fn a_color_target_variant_matches_the_bound_formats_and_keeps_other_state() {
+        let mut g = GraphicsState::default();
+        g.targets = targets(&[DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM]);
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth_bounds = true;
+        let mut bound = [DXGI_FORMAT_UNKNOWN; 8];
+        bound[0] = DXGI_FORMAT_R11G11B10_FLOAT;
+        bound[1] = DXGI_FORMAT_R8_UNORM; // incompatible integer export
+        bound[3] = DXGI_FORMAT_R16G16B16A16_FLOAT; // no declared target
+        let formats = g.color_formats_for(&bound);
+        assert_eq!(
+            formats[..4],
+            [DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN]
+        );
+        let variant = g.with_color_formats(formats);
+        assert_eq!(variant.color_formats(), formats);
+        assert_eq!(variant.depth_format, g.depth_format);
+        assert_eq!(variant.depth_bounds, g.depth_bounds);
+        assert_eq!(variant.blend, g.blend);
+        assert_eq!(variant.targets.NumRenderTargets, 3);
+        assert_ne!(variant.describe(), g.describe());
+    }
+
     const VS: &str = "float4 main(uint i : SV_VertexID) : SV_Position {
         float2 p = float2((i << 1) & 2, i & 2);
-        return float4(p * 2.0 - 1.0, 0.5, 1.0);
+        return float4(p * 2.0 - 1.0, 0.75, 1.0);
     }";
 
     /// A graphics pipeline with `DepthBoundsTestEnable` loads back from the
@@ -1233,14 +1313,14 @@ mod tests {
         let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
 
         let mut g = GraphicsState::default();
-        // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
-        // depth test itself off so only depth bounds gates the draw.
+        // WARP can ignore bounds with depth testing disabled. ALWAYS with
+        // depth writes off leaves bounds as the only rejecting test.
         #[repr(C, align(8))]
         struct Sub21(u32, D3D12_DEPTH_STENCIL_DESC1);
         let sub = Sub21(
             21,
             D3D12_DEPTH_STENCIL_DESC1 {
-                DepthEnable: false.into(),
+                DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
                 DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
                 DepthBoundsTestEnable: true.into(),
@@ -1279,19 +1359,18 @@ mod tests {
             &[&vs, &ps],
             &g.describe(),
         );
-        let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+        graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+        let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the depth-bounds pipeline was compiled again instead of loaded from the library"
         );
 
-        // Execute two draws against a depth buffer cleared to 0.5:
-        // 1) bounds [0.6, 1.0] -> rejected (target stays 0)
-        // 2) bounds [0.4, 0.6] replayed onto a fresh HostList -> passes (target becomes 255)
+        // Bounds compare the stored depth of 0.5 with the range. The
+        // incoming vertex depth of 0.75 distinguishes those two inputs.
         let make_tex = |format, flags, state, clear: D3D12_CLEAR_VALUE| {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -1378,6 +1457,11 @@ mod tests {
             out.unwrap()
         };
 
+        // The directly indexed root signature requires both heaps.
+        let heaps = [
+            Some(host.fallback_view_heap().expect("CBV/SRV/UAV heap").clone()),
+            Some(host.fallback_sampler_heap().expect("sampler heap").clone()),
+        ];
         let run_draw = |min: f32, max: f32| -> u8 {
             let mut state = crate::draw::State::default();
             let first_list = host.new_list().unwrap();
@@ -1409,6 +1493,7 @@ mod tests {
                 list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
+                list.list.SetDescriptorHeaps(&heaps);
                 list.list.SetGraphicsRootSignature(&root);
                 list.list.SetPipelineState(&pso);
                 list.list
@@ -1460,6 +1545,7 @@ mod tests {
         };
 
         assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
+        assert_eq!(run_draw(0.0, 0.4), 0, "depth 0.5 outside [0.0, 0.4] must be rejected");
         assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
     }
 

@@ -1,6 +1,6 @@
 # CGBJ / cool_fox Windows x64 package
 
-Download the `cool-fox-windows-x64` artifact from the **Windows x64 package** run in GitHub Actions. Extract the build ZIP inside the artifact and keep its directory structure. The executable is at `target\release\victory.exe`. The package includes the launchers, a configuration template, the license, and the source for the build.
+Download the `cool-fox-windows-x64-<commit>` artifact from the **Windows x64 package** run in GitHub Actions. Extract the build ZIP inside the artifact and keep its directory structure. The executable is at `target\release\victory.exe`. The package includes the launchers, a configuration template, the license, the source, the build commit, and a changelog with comparison commands.
 
 Use Windows 10 or 11 x64, an AVX2-capable CPU, and a current Direct3D 12 graphics driver with shader model 6.6 and mesh shader support. The launchers require your own Xbox Series dump with `game_scarlett_master.exe` in the selected directory. Keep the dump outside the extracted package and any source checkout.
 

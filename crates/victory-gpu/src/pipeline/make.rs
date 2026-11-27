@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
-use super::host::{GraphicsState, HostPipeline};
+use super::host::{GraphicsState, HostPipeline, TargetFormats};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -37,6 +37,8 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Other color-target layouts used with the same title pipeline.
+    next_variant: OnceLock<Arc<Pending>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -128,6 +130,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            next_variant: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -234,6 +237,36 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
+}
+
+/// Make the host PSO for the formats actually bound to this draw.
+pub(crate) fn ready_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let enabled = *ON.get_or_init(|| std::env::var_os("VICTORY_TARGET_VARIANTS").is_none_or(|v| v != "0"));
+    if enabled && let Some(state) = &p.graphics {
+        let formats = state.color_formats_for(bound);
+        if formats != state.color_formats() {
+            let mut node = p;
+            // Bound resource usage for a title pipeline that keeps
+            // changing its target layout.
+            for _ in 0..16 {
+                node = node.next_variant.get_or_init(|| {
+                    tracing::info!(
+                        shaders = ?p.shaders,
+                        declared = ?state.color_formats(),
+                        bound = ?formats,
+                        "building a host pipeline for the draw's color target formats"
+                    );
+                    Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(state.with_color_formats(formats)))))
+                });
+                if node.graphics.as_ref().is_some_and(|state| state.color_formats() == formats) {
+                    return ready(node);
+                }
+            }
+            return None;
+        }
+    }
+    ready(p)
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker

@@ -48,15 +48,21 @@ jobs:
           Copy-Item target\release\victory.exe "$stage\target\release\"
           Copy-Item scripts\play.ps1 "$stage\scripts\"
           Copy-Item Play-VIctory.cmd, Play-VIctory-4GB.cmd, victory.example.toml, LICENSE, docs\windows-package.md $stage
-          git archive --format=zip --output="$stage\source.zip" HEAD
+          Copy-Item docs\rendering-update.md "$stage\CHANGELOG.md"
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could not read the build commit' }
+          Set-Content -Path "$stage\BUILD-COMMIT.txt" -Value $commit -Encoding ascii
+          git archive --format=zip --output="$stage\source.zip" $commit
           if ($LASTEXITCODE -ne 0) { throw 'Could not archive the matching source' }
 
-          $zip = "cool-fox-windows-x64-$($env:GITHUB_SHA.Substring(0, 12)).zip"
+          $zip = "cool-fox-windows-x64-$($commit.Substring(0, 12)).zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip
           $smoke = Join-Path $env:RUNNER_TEMP 'VIctory extracted package'
           Expand-Archive -LiteralPath $zip -DestinationPath $smoke
           Push-Location $smoke
           try {
+            if ((Get-Content .\BUILD-COMMIT.txt) -ne $commit) { throw 'Packaged commit does not match the build' }
+            if (!(Test-Path .\CHANGELOG.md -PathType Leaf)) { throw 'Packaged changelog is missing' }
             $help = & .\target\release\victory.exe --help
             if ($LASTEXITCODE -ne 0 -or ($help -join "`n") -notmatch '(?m)^Usage:') { throw 'CLI help failed' }
             $help | Write-Output
@@ -81,7 +87,7 @@ jobs:
       - name: Upload Windows ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: cool-fox-windows-x64
+          name: cool-fox-windows-x64-${{ github.sha }}
           path: cool-fox-windows-x64-*.zip
           if-no-files-found: error
           compression-level: 0
@@ -105,8 +111,18 @@ jobs:
             $failed.Line >> $env:GITHUB_STEP_SUMMARY
             '```' >> $env:GITHUB_STEP_SUMMARY
           }
+          $counts = [regex]::Matches(($results.Line -join "`n"), '(?m)^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;')
+          if ($counts.Count -gt 0) {
+            $passed = $failures = $ignored = 0
+            foreach ($count in $counts) {
+              $passed += [int]$count.Groups[1].Value
+              $failures += [int]$count.Groups[2].Value
+              $ignored += [int]$count.Groups[3].Value
+            }
+            Write-Output "::notice title=Windows workspace tests::$passed passed, $failures failed, $ignored ignored"
+          }
           if ($status -ne 0) {
-            $diagnostics = @($failed.Line) + @($results.Line | Where-Object { $_ -match 'FAILED|^error' })
+            $diagnostics = @($failed.Line) + @($results.Line | Where-Object { $_ -match '^error|panicked at' })
             foreach ($line in ($diagnostics | Where-Object { $_ } | Select-Object -First 8)) {
               $escaped = $line.Replace('%', '%25')
               Write-Output "::error title=Windows workspace test::$escaped"
