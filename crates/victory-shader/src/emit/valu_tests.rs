@@ -1110,6 +1110,28 @@ fn v_sin_and_v_cos_f32_reduce_large_turns() {
 }
 
 #[test]
+fn sdwa_word_write_sign_extends_instead_of_zero_padding() {
+    // Convert an f16 in v1 to i16 and write it through the requested SDWA destination.
+    // v0 starts with a nonzero word so padding, sign extension and preserving are distinct.
+    let inputs = [[0xbc00, 0x5a5a_c3c3, 0, 0], [0x3c00, 0x5a5a_c3c3, 0, 0]];
+    for (select, unused, expected) in [
+        (4, 1, [0xffff_ffff, 0x0000_0001]),
+        (4, 0, [0x0000_ffff, 0x0000_0001]),
+        (4, 2, [0x5a5a_ffff, 0x5a5a_0001]),
+        (5, 1, [0xffff_0000, 0x0001_0000]),
+    ] {
+        let shader = build_valu_cs(&[
+            vop1(0x001, 0, vgpr(2)),
+            vop1(0x053, 0, 0xf9),
+            (4 << 16) | (unused << 11) | (select << 8) | 1,
+        ]);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            assert_eq!(got, expected[i], "{backend}: dst_sel {select}, dst_unused {unused}, case {i}");
+        });
+    }
+}
+
+#[test]
 fn v_cvt_u16_and_i16_f16_saturate() {
     // v_mov_b32 v0, 0; v_cvt_u16_f16 / v_cvt_i16_f16 v0, v1 (VOP1 0x052 / 0x053).
     let cases: &[(u16, u16, u16)] = &[
