@@ -155,6 +155,12 @@ impl Shader {
             .get_or_init(|| {
                 let _measured = crate::host::profile::measure(crate::host::profile::Stage::Shader);
                 let done = translate(&self.container, &self.hash);
+                if self.stage == "pixel" && tracing::enabled!(target: "victory_gpu::cache_audit", tracing::Level::INFO)
+                    && self.container.windows(b"PS_PedTex".len()).any(|word| word == b"PS_PedTex")
+                {
+                    tracing::info!(target: "victory_gpu::cache_audit", shader = %self.hash,
+                        translated = done.is_ok(), "PS_PedTex shader requested");
+                }
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {

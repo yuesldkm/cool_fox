@@ -59,6 +59,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    tracing::info!(target: "victory_gpu::cache_audit", path = %dir.display(), "pipeline cache directory");
     let _ = DIR.set(dir);
 }
 
@@ -520,9 +521,15 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    let audit = |source: &str| {
+        LABEL.with(|label| tracing::info!(target: "victory_gpu::cache_audit",
+            pso = name, shaders = %label.borrow(), source, "host pipeline cache result"));
+    };
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        let result = create();
+        audit(if result.is_ok() { "compiled" } else { "refused" });
+        return result;
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -537,6 +544,7 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            audit("loaded");
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -548,7 +556,9 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        let result = create();
+        audit(if result.is_ok() { "compiled" } else { "refused" });
+        result?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {

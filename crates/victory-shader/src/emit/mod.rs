@@ -290,6 +290,16 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 /// this instead of on the whole executable, so a rebuild that leaves the
 /// translator alone keeps its translations. Call it after the device is made.
 pub fn translation_fingerprint() -> Vec<u8> {
+    let mut out = translation_options_fingerprint();
+    for setting in host_settings() {
+        out.extend_from_slice(&setting.to_le_bytes());
+    }
+    out
+}
+
+/// The source, build profile and switches shared by all host adapters.
+/// Add the current [`host_settings`] when selecting a cached translation.
+pub fn translation_options_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
@@ -302,10 +312,6 @@ pub fn translation_fingerprint() -> Vec<u8> {
         }
         out.push(0);
     }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
