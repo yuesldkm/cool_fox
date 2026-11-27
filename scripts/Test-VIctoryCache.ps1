@@ -5,6 +5,7 @@ param(
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]{0,59}$')][string]$RunId,
     [string]$SeedFrom,
     [switch]$LauncherDefaults,
+    [switch]$DrawTrace,
     [switch]$Inspect
 )
 
@@ -15,6 +16,11 @@ $launcher = Join-Path $package 'Play-VIctory.cmd'
 if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw "Missing $launcher" }
 $runner = Join-Path $package 'victory-3d-rtx-pareto-residency.exe'
 if (!(Test-Path -LiteralPath $runner -PathType Leaf)) { $runner = Join-Path $package 'target\release\victory.exe' }
+$diagnosticsSwitch = Select-String -LiteralPath $launcher -Pattern 'VICTORY_DIAGNOSTICS_EXE' -SimpleMatch -Quiet
+if ($DrawTrace -and !$diagnosticsSwitch) { throw 'This package predates the F8 draw trace.' }
+if ($DrawTrace -or ($diagnosticsSwitch -and !$LauncherDefaults -and $env:VICTORY_DIAGNOSTICS_EXE -eq '1')) {
+    $runner = Join-Path $package 'target\diag\victory.exe'
+}
 if (!(Test-Path -LiteralPath $runner -PathType Leaf)) { throw "Missing $runner" }
 
 $tag = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -47,6 +53,7 @@ $log = Join-Path $logDir "$RunId-$tag.log"
 $changed = @{}
 function Set-SessionVariable([string]$Name, $Value) {
     if (!$changed.ContainsKey($Name)) { $changed[$Name] = [Environment]::GetEnvironmentVariable($Name, 'Process') }
+    if ($null -eq $Value) { $Value = [NullString]::Value }
     [Environment]::SetEnvironmentVariable($Name, $Value, 'Process')
 }
 
@@ -63,6 +70,11 @@ try {
     Set-SessionVariable 'VICTORY_CACHE_DIR' $cache
     Set-SessionVariable 'VICTORY_FRAME_PROFILE' '1'
     Set-SessionVariable 'VICTORY_LOG' 'warn,victory_gpu::cache_audit=info,victory_gpu::pipeline=info,victory_gpu::frame_profile=info,victory_gpu::bake_sources=info,victory_gpu::tile_dispatch=info'
+    if ($DrawTrace) {
+        Set-SessionVariable 'VICTORY_DIAGNOSTICS_EXE' '1'
+        Set-SessionVariable 'VICTORY_DRAW_TRACE_DIR' (Join-Path $logDir "$RunId-$tag-draws")
+        Set-SessionVariable 'VICTORY_LOG' "$env:VICTORY_LOG,victory_gpu::draw_audit=info"
+    }
 
     $header = @(
         "Run ID $RunId"
@@ -85,11 +97,16 @@ try {
     & $runner config | Tee-Object -FilePath $log -Append
     if ($LASTEXITCODE -ne 0) { throw 'The selected executable could not resolve its configuration.' }
     Write-Host "Report $log"
+    if ($DrawTrace) { Write-Host "Hold F8 in the focused game window until a draw trace is armed. Trace folder $env:VICTORY_DRAW_TRACE_DIR" }
     if (!$Inspect) {
         & cmd.exe /d /c '.\Play-VIctory.cmd 2>&1' | Tee-Object -FilePath $log -Append
         if ($LASTEXITCODE -ne 0) { throw "VIctory exited with code $LASTEXITCODE" }
     }
 } finally {
     Pop-Location
-    foreach ($name in $changed.Keys) { [Environment]::SetEnvironmentVariable($name, $changed[$name], 'Process') }
+    foreach ($name in $changed.Keys) {
+        $value = $changed[$name]
+        if ($null -eq $value) { $value = [NullString]::Value }
+        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+    }
 }

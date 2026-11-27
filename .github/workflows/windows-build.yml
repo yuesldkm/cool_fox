@@ -49,7 +49,7 @@ jobs:
           New-Item -ItemType Directory -Path "$stage\target\release", "$stage\target\diag", "$stage\scripts" | Out-Null
           Copy-Item target\release\victory.exe "$stage\target\release\"
           Copy-Item target\diag\victory.exe "$stage\target\diag\"
-          Copy-Item scripts\play.ps1, scripts\Test-VIctoryCache.ps1 "$stage\scripts\"
+          Copy-Item scripts\play.ps1, scripts\Test-VIctoryCache.ps1, scripts\Compare-VIctoryDraws.ps1 "$stage\scripts\"
           Copy-Item Play-VIctory.cmd, Play-VIctory-4GB.cmd, victory.example.toml, LICENSE, docs\windows-package.md $stage
           Copy-Item docs\rendering-update.md, docs\frame-and-shadow-update.md, docs\material-and-shadow-update.md $stage
           Copy-Item docs\render-cache-investigation.md "$stage\CHANGELOG.md"
@@ -86,12 +86,13 @@ jobs:
             $env:VICTORY_CACHE_DIR = $seed
             $env:VICTORY_RENDER_SCALE = '0.83'
             $runId = 'package-' + $commit.Substring(0, 12)
-            $probe = & .\scripts\Test-VIctoryCache.ps1 -Inspect -LauncherDefaults -RunId $runId -SeedFrom $seed
+            $probe = & .\scripts\Test-VIctoryCache.ps1 -Inspect -LauncherDefaults -DrawTrace -RunId $runId -SeedFrom $seed
             $testCache = Join-Path $env:LOCALAPPDATA "VIctory\cache-checks\run-$runId"
             if (($probe -join "`n") -notmatch [regex]::Escape("Test cache $testCache") -or ($probe -join "`n") -match 'Override VICTORY_RENDER_SCALE=') {
               throw 'The cache probe did not isolate its settings or cache'
             }
-            if ($env:VICTORY_CACHE_DIR -ne $seed -or $env:VICTORY_RENDER_SCALE -ne '0.83') {
+            if (($probe -join "`n") -notmatch 'target\\diag\\victory\.exe') { throw 'The draw trace did not select the diagnostics executable' }
+            if ($env:VICTORY_CACHE_DIR -ne $seed -or $env:VICTORY_RENDER_SCALE -ne '0.83' -or $env:VICTORY_DIAGNOSTICS_EXE -or $env:VICTORY_DRAW_TRACE_DIR) {
               throw 'The cache probe changed the caller environment'
             }
             foreach ($file in 'shaders\fixture', 'pipelines\early-pipelines.txt') {
@@ -100,6 +101,15 @@ jobs:
               }
             }
             $probe | Write-Output
+            $far = Join-Path $env:RUNNER_TEMP 'far-ops.txt'
+            $near = Join-Path $env:RUNNER_TEMP 'near-ops.txt'
+            Set-Content $far '1 list 0x123 mesh 42 [mesh aaaaaaaaaaaaaaaa, pixel bbbbbbbbbbbbbbbb] rtv=[28] variant=aaaa'
+            Set-Content $near '1 list 0x0 DROPPED mesh [mesh cccccccccccccccc, pixel bbbbbbbbbbbbbbbb] rtv=[28] variant=bbbb: refused'
+            $delta = @(& .\scripts\Compare-VIctoryDraws.ps1 -Far $far -Near $near)
+            if ($delta.Count -ne 2 -or !($delta | Where-Object { $_.Status -eq 'dropped' -and $_.Near -eq 1 -and $_.Variant -eq 'bbbb' })) {
+              throw 'The draw comparison missed the close-range pipeline refusal'
+            }
+            $delta | Format-Table | Out-String | Write-Output
             $PSNativeCommandUseErrorActionPreference = $false
             foreach ($launcher in '.\Play-VIctory.cmd', '.\Play-VIctory-4GB.cmd') {
               $output = & cmd.exe /d /c "$launcher 2>&1"
@@ -107,6 +117,10 @@ jobs:
                 throw "$launcher failed its missing-game-directory check"
               }
             }
+          } catch {
+            $message = $_.Exception.Message.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=Package smoke test::$message"
+            throw
           } finally {
             Pop-Location
           }
