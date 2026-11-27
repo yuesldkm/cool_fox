@@ -821,8 +821,8 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
-fn dropped(pipeline: usize) {
-    crate::pipeline::note_drop(pipeline as This);
+fn dropped(pipeline: usize, bound: &crate::pipeline::host::TargetFormats, operation: &str) {
+    crate::pipeline::note_graphics_drop(pipeline as This, bound, operation);
     if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
         last.push_str(" DROPPED");
     }
@@ -3322,9 +3322,11 @@ impl State {
         let Some(p) = self.host_pipeline() else {
             return kind;
         };
-        let mut text = format!("{kind} {}", p.name);
+        let mut text = format!("{kind} {} rtv={:?}", p.name, self.target_formats.map(|format| format.0));
         // What it draws into (a dispatch writes through its views below).
         if !compute {
+            let variant = crate::pipeline::graphics_variant(self.pipeline as This, &self.target_formats);
+            let _ = write!(text, " variant={variant}");
             let described = |t: usize| {
                 crate::resource::host_made(t as This).map(|r| {
                     // SAFETY: a live resource.
@@ -3593,7 +3595,7 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            dropped(self.pipeline, &self.target_formats, "mesh");
         }
     }
 
@@ -4069,7 +4071,7 @@ impl State {
                 (vertices, first)
             };
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            list.note_op(|| self.op_text(format!("draw {count}x{instances} vertex={from} instance={first_instance}"), false));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -4082,7 +4084,7 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            dropped(self.pipeline, &self.target_formats, "draw");
         }
     }
 
@@ -4167,7 +4169,7 @@ impl State {
                 return false;
             }
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            list.note_op(|| self.op_text(format!("indexed {indices}x{instances} first={first} base={base} instance={first_instance}"), false));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -4180,7 +4182,7 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            dropped(self.pipeline, &self.target_formats, "indexed");
         }
     }
 }
@@ -4284,7 +4286,11 @@ impl State {
         let why = |_: &str| {};
         let Some(p) = self.host_pipeline() else {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            if kind == DISPATCH {
+                crate::pipeline::note_drop(self.pipeline as This);
+            } else {
+                crate::pipeline::note_graphics_drop(self.pipeline as This, &self.target_formats, "indirect");
+            }
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256

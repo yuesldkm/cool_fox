@@ -9302,6 +9302,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
+            #[cfg(feature = "diagnostics")]
+            crate::capture::poll_draw_trace(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

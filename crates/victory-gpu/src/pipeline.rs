@@ -561,6 +561,27 @@ pub(crate) fn note_drop(this: This) {
     }
 }
 
+/// For graphics draws, report the outcome for the exact target variant.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_graphics_drop(this: This, bound: &host::TargetFormats, operation: &str) {
+    if this.is_null() {
+        note_why(format!("{operation} no pipeline set"));
+        return;
+    }
+    let p = pipeline(this);
+    let reason = skipped_shader(p)
+        .map(|hash| format!("skipped shader {hash}"))
+        .or_else(|| make::missing_for(&p.host, bound))
+        .unwrap_or_else(|| "draw rejected after pipeline creation".into());
+    let key = make::variant_key(&p.host, bound);
+    note_why(format!("{operation} {:?} rtv={:?} variant={key}: {reason}", p.shaders, bound.map(|format| format.0)));
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn graphics_variant<'a>(this: This, bound: &host::TargetFormats) -> &'a str {
+    make::variant_key(&pipeline(this).host, bound)
+}
+
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {

@@ -277,6 +277,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 
 /// Make the host PSO for the formats actually bound to this draw.
 pub(crate) fn ready_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    ready(variant_for(p, bound, true)?)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn missing_for(p: &Arc<Pending>, bound: &TargetFormats) -> Option<String> {
+    match variant_for(p, bound, false) {
+        Some(variant) => missing(variant),
+        None => Some("no host pipeline variant for the bound color targets".to_owned()),
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn variant_key<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> &'a str {
+    variant_for(p, bound, false).map_or("unavailable", |variant| variant.key())
+}
+
+fn variant_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats, create: bool) -> Option<&'a Arc<Pending>> {
     static ON: OnceLock<bool> = OnceLock::new();
     let enabled = *ON.get_or_init(|| std::env::var_os("VICTORY_TARGET_VARIANTS").is_none_or(|v| v != "0"));
     if enabled && let Some(state) = &p.graphics {
@@ -286,7 +303,7 @@ pub(crate) fn ready_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Optio
             // Bound resource usage for a title pipeline that keeps
             // changing its target layout.
             for _ in 0..16 {
-                node = node.next_variant.get_or_init(|| {
+                let make = || {
                     tracing::info!(
                         shaders = ?p.shaders,
                         declared = ?state.color_formats(),
@@ -294,15 +311,16 @@ pub(crate) fn ready_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Optio
                         "building a host pipeline for the draw's color target formats"
                     );
                     Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(state.with_color_formats(formats)))))
-                });
+                };
+                node = if create { node.next_variant.get_or_init(make) } else { node.next_variant.get()? };
                 if node.graphics.as_ref().is_some_and(|state| state.color_formats() == formats) {
-                    return ready(node);
+                    return Some(node);
                 }
             }
             return None;
         }
     }
-    ready(p)
+    Some(p)
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -655,6 +673,28 @@ mod tests {
         assert!(p.left_out.is_none());
         let ordinary = super::super::shader("compute", b"synthetic ordinary compute bytecode");
         assert!(!Pending::new(vec![ordinary], None).scene_input);
+    }
+
+    #[test]
+    fn a_dropped_draw_reports_the_bound_target_variant() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN};
+        let mut graphics = GraphicsState::default();
+        graphics.targets.NumRenderTargets = 1;
+        graphics.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let root = Arc::new(Pending::new(Vec::new(), Some(Box::new(graphics))));
+        let mut bound = [DXGI_FORMAT_UNKNOWN; 8];
+        bound[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        assert!(variant_for(&root, &bound, false).is_none());
+        let variant = variant_for(&root, &bound, true).unwrap();
+        assert_ne!(variant.key(), root.key());
+        assert!(Arc::ptr_eq(variant_for(&root, &bound, false).unwrap(), variant));
+        assert!(variant.made.set(None).is_ok());
+        #[cfg(feature = "diagnostics")]
+        {
+            assert_eq!(variant_key(&root, &bound), variant.key());
+            assert_eq!(missing_for(&root, &bound).as_deref(), Some("refused []"));
+        }
+        assert!(root.made.get().is_none());
     }
 
     #[test]

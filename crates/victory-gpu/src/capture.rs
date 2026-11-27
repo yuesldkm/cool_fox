@@ -16,6 +16,36 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+static DRAW_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn draw_trace_folder() -> Option<&'static PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("VICTORY_DRAW_TRACE_DIR").map(PathBuf::from)).as_ref()
+}
+
+/// F8 in the focused window selects the next frame's operation listing.
+/// This trace does not select color or render target readbacks.
+pub(crate) fn poll_draw_trace(hwnd: windows::Win32::Foundation::HWND) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    static HELD: AtomicBool = AtomicBool::new(false);
+    let Some(dir) = draw_trace_folder() else { return };
+    // SAFETY: plain queries for the focused window and key state.
+    let down = unsafe { GetForegroundWindow() == hwnd.0 && GetAsyncKeyState(i32::from(VK_F8)) < 0 };
+    let was_down = HELD.swap(down, Relaxed);
+    if !down || was_down {
+        return;
+    }
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        tracing::warn!(%error, path = %dir.display(), "could not start the draw trace");
+        return;
+    }
+    let frame = crate::queue::presented() + 1;
+    DRAW_FRAME.store(frame, Relaxed);
+    tracing::info!(target: "victory_gpu::draw_audit", frame, path = %dir.display(), "F8 draw trace armed");
+}
+
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
@@ -60,7 +90,8 @@ pub(crate) fn listed(n: u64) -> bool {
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
     let frame = crate::queue::presented() + 1;
-    if !listed(frame) {
+    let hotkey = DRAW_FRAME.load(std::sync::atomic::Ordering::Relaxed) == frame;
+    if !hotkey && !listed(frame) {
         // Before the world: the last lines are kept, and written out when
         // it starts (`before-world-ops.txt`): what the title drew just
         // before (the title shows a title card there, whose text
@@ -89,7 +120,7 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
         }
         return;
     }
-    let Some(folder) = folder() else {
+    let Some(folder) = (if hotkey { draw_trace_folder() } else { folder() }) else {
         return;
     };
     static FILE: std::sync::Mutex<Option<(u64, u64, std::fs::File)>> = std::sync::Mutex::new(None);
