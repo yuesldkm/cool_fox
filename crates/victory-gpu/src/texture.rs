@@ -1256,7 +1256,9 @@ impl Staging {
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
         let read = self.refresh_timed();
-        REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let elapsed = whole.elapsed();
+        REFRESH_WAITS[3].fetch_add(elapsed.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::host::profile::texture_refresh(elapsed, read);
         read
     }
 

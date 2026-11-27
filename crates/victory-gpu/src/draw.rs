@@ -1466,21 +1466,17 @@ impl State {
         crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
-    }
-
-    /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn draw_pipeline(&self) -> Option<&'static HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
-        let Some(p) = self.host_pipeline() else {
-            return false;
-        };
+        self.host_pipeline()
+    }
+
+    /// Brings the host list up to date for a draw or mesh dispatch using
+    /// the pipeline already selected for the bound targets.
+    fn prepare_for(&mut self, list: &HostList, p: &HostPipeline, indexed: bool, mesh: bool) -> bool {
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -2314,7 +2310,9 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        // Draws recorded on other cores can read a shared cache line. Only
+        // compete to write it when the frame actually changes.
+        let first = FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame;
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
@@ -2531,6 +2529,7 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        let _timed = crate::host::profile::measure(crate::host::profile::Stage::TextureQueue);
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -3102,6 +3101,7 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        let _recording = crate::host::profile::measure(crate::host::profile::Stage::Recording);
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -3497,35 +3497,30 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        let _recording = crate::host::profile::measure(crate::host::profile::Stage::Recording);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = mesh_test() != 1
-            && mesh_kept(self.pipeline)
-            && self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    self.mesh_scissor(list, true);
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(p) = self.host_pipeline() {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
-                    }
-                    // (The host takes 65,535 groups in a dimension: more is
-                    // undefined there.)
-                    if x > 65_535 {
-                        once!(x, "a mesh dispatch of more groups than the host takes: cut");
-                    }
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    self.drew(self.host_pipeline());
-                    self.mesh_scissor(list, false);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = mesh_test() != 1 && mesh_kept(self.pipeline) && self.draw_pipeline().is_some_and(|p| {
+            if !self.prepare_for(list, p, false, true) {
+                return false;
+            }
+            let Ok(l6) = list.list.cast::<ID3D12GraphicsCommandList6>() else { return false };
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            self.mesh_scissor(list, true);
+            #[cfg(feature = "diagnostics")]
+            list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
+            if x > 65_535 {
+                once!(x, "a mesh dispatch of more groups than the host takes: cut");
+            }
+            // SAFETY: an open list with everything set. D3D12 limits each dimension to 65,535.
+            unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+            self.drew(p);
+            self.mesh_scissor(list, false);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            true
+        });
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -3986,17 +3981,20 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        let _recording = crate::host::profile::measure(crate::host::profile::Stage::Recording);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let ready = self.prepare(list, false);
-        // A pipeline with the rectangle geometry stage draws the title's
-        // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
-        if ran {
-            // Rectangles were expanded into their own vertex buffers.
-            let (count, from) = if rects {
+        let ran = self.draw_pipeline().is_some_and(|p| {
+            if !self.prepare_for(list, p, false, false) {
+                return false;
+            }
+            // A pipeline without the rectangle geometry stage needs the
+            // expanded vertices in their own buffers.
+            let (count, from) = if self.topology == RECTANGLES && !p.rects {
+                if !self.rectangles(list, p, vertices, first) {
+                    return false;
+                }
                 (vertices / 3 * 6, 0)
             } else {
                 (vertices, first)
@@ -4008,9 +4006,10 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            self.drew(self.host_pipeline());
+            self.drew(p);
             DRAWN.fetch_add(1, Ordering::Relaxed);
-        }
+            true
+        });
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4018,18 +4017,9 @@ impl State {
         }
     }
 
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        self.host_pipeline().is_some_and(|p| p.rects)
-    }
-
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = self.host_pipeline() else {
-            return false;
-        };
+    fn rectangles(&self, list: &HostList, p: &HostPipeline, count: u32, first: u32) -> bool {
         let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
@@ -4095,17 +4085,18 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        let _recording = crate::host::profile::measure(crate::host::profile::Stage::Recording);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
-        // Indexed rectangles are drawn by the rectangle geometry stage
-        // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
-        if lost {
-            once!("indexed rectangles not drawn");
-        }
-        let ran = !lost && self.prepare(list, true);
-        if ran {
+        let ran = self.draw_pipeline().is_some_and(|p| {
+            if self.topology == RECTANGLES && !p.rects {
+                once!("indexed rectangles not drawn");
+                return false;
+            }
+            if !self.prepare_for(list, p, true, false) {
+                return false;
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
@@ -4113,9 +4104,10 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(self.host_pipeline());
+            self.drew(p);
             DRAWN.fetch_add(1, Ordering::Relaxed);
-        }
+            true
+        });
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4136,8 +4128,8 @@ impl State {
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
-    fn drew(&mut self, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+    fn drew(&mut self, p: &HostPipeline) {
+        if self.batch.is_some() && p.stages.iter().any(|stage| stage.translated().stores) {
             self.batch = None;
         }
     }
@@ -4203,6 +4195,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let _recording = crate::host::profile::measure(crate::host::profile::Stage::Recording);
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -4373,8 +4366,8 @@ impl State {
             }
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare_for(list, p, kind == INDEXED, false),
+            MESH => self.prepare_for(list, p, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -4409,7 +4402,7 @@ impl State {
         if kind == DISPATCH {
             self.buffers_written();
         } else {
-            self.drew(Some(p));
+            self.drew(p);
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it

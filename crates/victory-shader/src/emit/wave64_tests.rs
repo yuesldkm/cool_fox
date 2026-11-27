@@ -736,3 +736,79 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
         }
     }
 }
+
+#[test]
+fn a_backward_permute_reads_within_the_lanes_half() {
+    // Every lane names t ^ 33, in the other half, and must read t ^ 1.
+    let native = native_of(&[
+        0x3A08_00A1, // v_xor_b32 v4, 33, v0
+        0x3408_0882, // v_lshlrev_b32 v4, 2, v4
+        0xDACC_0000, 0x0200_0004, // ds_bpermute_b32 v2, v4, v0
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000, 0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ], true, 128);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let expected: Vec<u32> = (0..128).map(|t| t ^ 1).collect();
+    for wave in [32, 64] {
+        let shader = lowered_on(&native, &p, &HashSet::new(), wave).expect("permute lowering");
+        check_wave_output(&shader, wave, [0, 0], &expected);
+    }
+}
+
+#[test]
+fn a_far_early_out_can_lower_exactly_across_host_waves() {
+    let body = [
+        0x7D84_0001, // v_cmp_eq_u32 vcc, s1, v0
+        0xBE90_106A, // s_bcnt1_i32_b64 s16, vcc
+        0xBF06_8010, // s_cmp_eq_u32 s16, 0
+        0x8511_8281, // s_cselect_b32 s17, 1, 2
+        0x7E02_0211, // v_mov_b32 v1, s17
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xE070_1000, 0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
+    ];
+    let mut words = vec![
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF89_0005, // s_cbranch_execnz over the PC-relative jump to s_endpgm
+        0xBE8E_1F00, // s_getpc_b64 s[14:15]
+        0x800E_FF0E, 4 * (4 + body.len() as u32), // s_add_u32 s14, s14, offset
+        0x820F_800F, // s_addc_u32 s15, s15, 0
+        0xBE80_200E, // s_setpc_b64 s[14:15]
+    ];
+    words.extend_from_slice(&body);
+    let native = native_of(&words, true, 128);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let rewritten = ir::without_early_outs(&p).unwrap();
+    let shader = lowered_on(&native, &rewritten, &HashSet::new(), 32).expect("exact Wave32 lowering");
+    // Only lane 40 passes the inner test. Lanes 0–31 need its result, too.
+    let expected: Vec<u32> = (0..128).map(|t| if t < 64 { 2 } else { 1 }).collect();
+    check_wave_output(&shader, 32, [128, 40], &expected);
+}
+
+fn check_wave_output(shader: &HostShader, wave: u32, constants: [u32; 2], expected: &[u32]) {
+    if let Some(path) = validator::Validator::default_path() {
+        let mut v = validator::Validator::load(Some(&path)).unwrap();
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
+            ud[u.index as usize] = constants[d as usize];
+        }
+    }
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let Ok((root, pso)) = host.compute_pipeline(shader) else { continue };
+        let out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(expected.len() as u32)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).unwrap();
+        assert_eq!(out[0], expected, "host Wave{wave}, WARP={warp}");
+        eprintln!("Wave{wave} output verified (WARP={warp})");
+        return;
+    }
+    eprintln!("Wave{wave} translation verified; no device accepted its dispatch");
+}

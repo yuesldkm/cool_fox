@@ -40,15 +40,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release
         run: cargo build --release --locked -p victory
+      - name: Build diagnostics
+        run: cargo build --profile diag --locked -p victory --features diagnostics
       - name: Create and smoke-test ZIP
         shell: pwsh
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'victory-package'
-          New-Item -ItemType Directory -Path "$stage\target\release", "$stage\scripts" | Out-Null
+          New-Item -ItemType Directory -Path "$stage\target\release", "$stage\target\diag", "$stage\scripts" | Out-Null
           Copy-Item target\release\victory.exe "$stage\target\release\"
+          Copy-Item target\diag\victory.exe "$stage\target\diag\"
           Copy-Item scripts\play.ps1 "$stage\scripts\"
           Copy-Item Play-VIctory.cmd, Play-VIctory-4GB.cmd, victory.example.toml, LICENSE, docs\windows-package.md $stage
-          Copy-Item docs\rendering-update.md "$stage\CHANGELOG.md"
+          Copy-Item docs\frame-and-shadow-update.md "$stage\CHANGELOG.md"
           $commit = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could not read the build commit' }
           Set-Content -Path "$stage\BUILD-COMMIT.txt" -Value $commit -Encoding ascii
@@ -65,6 +68,8 @@ jobs:
             if (!(Test-Path .\CHANGELOG.md -PathType Leaf)) { throw 'Packaged changelog is missing' }
             $help = & .\target\release\victory.exe --help
             if ($LASTEXITCODE -ne 0 -or ($help -join "`n") -notmatch '(?m)^Usage:') { throw 'CLI help failed' }
+            $diagHelp = & .\target\diag\victory.exe --help
+            if ($LASTEXITCODE -ne 0 -or ($diagHelp -join "`n") -notmatch '(?m)^Usage:') { throw 'Diagnostics CLI help failed' }
             $help | Write-Output
             $env:VICTORY_GAME_DIR = Join-Path $smoke 'missing title'
             $env:VICTORY_CONFIG = (Resolve-Path .\victory.example.toml).Path

@@ -1493,6 +1493,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_pixel_shader_preserves_depth_before_shader() {
+        let color = [0x7E00_02F2u32, 0xF800_180F, 0, 0xBF81_0000]; // exp mrt0
+        let depth = [0x7E00_02F2u32, 0xF800_1881, 0, 0xBF81_0000]; // exp mrtz
+        let emit_pixel = |words: &[u32], db_shader_control, kind| {
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 1,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control, patches: vec![] },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = kind == 16;
+            let output = SigElement {
+                name: if target { "SV_Target" } else { "SV_Depth" }.into(),
+                index: 0,
+                kind,
+                comp: 9,
+                interp: 0,
+                row: target.then_some(0),
+                col: 0,
+                cols: if target { 4 } else { 1 },
+                usage: if target { 15 } else { 1 },
+                half: false,
+            };
+            let osg1 = container::signature(&[output], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let container = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            emit(&container, &native, &p, &st, &io, &res).unwrap().dxil
+        };
+        let late = emit_pixel(&color, 0x50, 16);
+        let early = emit_pixel(&color, 0x1050, 16);
+        assert_ne!(late, early, "the guest mode must reach the DXIL shader flags");
+        assert_eq!(emit_pixel(&depth, 0x51, 17), emit_pixel(&depth, 0x1051, 17));
+        #[cfg(windows)]
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut validator = super::validator::Validator::load(Some(&path)).unwrap();
+            validator.validate(&mut early.clone()).unwrap();
+        }
+    }
+
     /// A wave64 compute program that writes only EXEC's high dword
     /// (`s_mov_b32 exec_hi, 0`) before a vector instruction. The new mask was
     /// opaque and keyed by the unchanged low dword, so building its lane bit

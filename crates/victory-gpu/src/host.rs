@@ -42,6 +42,7 @@ pub(crate) struct Host {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
+    spans: Mutex<Option<Option<spans::Spans>>>,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
     rtv_size: u32,
@@ -634,6 +635,12 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+fn copied_back(since: std::time::Instant) {
+    let elapsed = since.elapsed();
+    COPY_BACK[0].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    profile::add(profile::Stage::Readback, elapsed);
+}
+
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued; how much of
 /// that while the thread that holds the submission lock was working (the
@@ -672,7 +679,9 @@ fn worked() -> u64 {
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
-    CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let elapsed = since.elapsed();
+    CARD_CLOCK_US[2].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    profile::add(profile::Stage::Fence, elapsed);
 }
 
 /// What [`CARD_CLOCK_US`] is measured with.
@@ -972,6 +981,7 @@ fn create() -> windows::core::Result<Host> {
             queue,
             fence,
             submitted: Mutex::new(0),
+            spans: Mutex::new(None),
             event,
             rtvs,
             rtv_size,
@@ -3693,9 +3703,9 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+pub(crate) mod profile;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
-#[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
@@ -4908,7 +4918,7 @@ impl Host {
                     }
                 }
                 crate::land::spent(crate::land::stat::DONE, finishing);
-                COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+                copied_back(landing);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
@@ -5394,7 +5404,7 @@ impl Host {
                     }
                 }
                 hand_back(&back);
-                COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+                copied_back(copying);
             }
             // In the order given: what tells the title the card is done.
             let mut last = 0;
@@ -5487,7 +5497,9 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
+        let lock_wait = profile::measure(profile::Stage::SubmitLock);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        drop(lock_wait);
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -5697,6 +5709,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
+        profile::add(profile::Stage::Prepare, (prepared - started).saturating_sub(settled));
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -5709,14 +5722,19 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        #[cfg(feature = "diagnostics")]
+        let per_list_timing = timing();
+        #[cfg(not(feature = "diagnostics"))]
+        let per_list_timing = false;
+        if (late || !per_list_timing)
+            && let Some([front, back]) = self.span_lists(*submitted + 1)
+        {
+            lists.insert(0, Some(front));
+            lists.push(Some(back));
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
         if late {
             *submitted += 1;
-            #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
-            }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -5885,7 +5903,7 @@ impl Host {
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
-        COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        copied_back(copying);
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
@@ -8663,6 +8681,7 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
+    profile: Option<profile::Frames>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
 }
@@ -9266,7 +9285,12 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            let present = profile::measure(profile::Stage::Present);
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            drop(present);
+            if let Some(profile) = &mut p.profile {
+                profile.record(self, frame, width, height, format.0);
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9323,6 +9347,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                profile: profile::on().then(profile::Frames::default),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })

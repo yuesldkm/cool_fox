@@ -623,6 +623,24 @@ fn unspill(
 /// Rename register reads and writes after changing edges in a reducible graph.
 fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     let order = reverse_postorder(&blocks);
+    if order.len() != blocks.len() {
+        // Rewriting an edge can leave whole blocks with old SSA values.
+        // Keep block indices, but discard dead instructions and predecessors
+        // before building SSA and examining uses again.
+        let mut live = vec![false; blocks.len()];
+        for &b in &order {
+            live[b] = true;
+        }
+        for (b, block) in blocks.iter_mut().enumerate() {
+            if live[b] {
+                block.preds.retain(|&pred| live[pred]);
+            } else {
+                block.preds.clear();
+                block.insts.clear();
+                block.exit = Exit::End;
+            }
+        }
+    }
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
     let mut new_value = || {
@@ -729,21 +747,15 @@ pub(crate) fn thread_edges(
 /// only when no lane of the wave is left; scalar code has no effects. The
 /// body is then code every lane runs, which a console wave run as two host
 /// waves needs for the barriers of its exchanges and LDS accesses.
+/// Also handles an `s_cbranch_execnz` over a long jump to the end.
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     let mut blocks = p.blocks.clone();
     let mut any = false;
-    for block in &mut blocks {
-        let Exit::Branch { taken, not_taken } = block.exit else {
-            continue;
-        };
-        if ends(taken) && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
+    for (b, block) in blocks.iter_mut().enumerate() {
+        if let Some(next) = early_out_continuation(p, b) {
             block.insts.pop();
-            block.exit = Exit::Jump(not_taken);
+            block.exit = Exit::Jump(next);
             any = true;
         }
     }
@@ -756,6 +768,62 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     link(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
     Some(rename(blocks, p.wave64, p.vgprs))
+}
+
+fn ends_program(p: &Program, b: usize) -> bool {
+    p.blocks[b].exit == Exit::End
+        && p.blocks[b].insts.iter().all(|i| i.name() == "s_endpgm")
+}
+
+/// The compiler can jump past the 16-bit branch range by computing the
+/// target from the program counter. Keep any extra work on either path.
+fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
+    let block = &p.blocks[b];
+    let Exit::Branch { taken, not_taken } = block.exit else {
+        return None;
+    };
+    match block.insts.last()?.name() {
+        "s_cbranch_execz" if ends_program(p, taken) => Some(not_taken),
+        "s_cbranch_execnz" => {
+            let jump = &p.blocks[not_taken];
+            let Exit::Jump(target) = jump.exit else { return None };
+            let address_only = jump.insts.iter().map(Inst::name).eq([
+                "s_getpc_b64", "s_add_u32", "s_addc_u32", "s_setpc_b64",
+            ]);
+            (address_only && ends_program(p, target)).then_some(taken)
+        }
+        _ => None,
+    }
+}
+
+fn copy_source(copy: &HashMap<Value, Value>, mut value: Value) -> Value {
+    while let Some(&source) = copy.get(&value) {
+        value = source;
+    }
+    value
+}
+
+/// Follow moves through scalar joins that carry the same value on every
+/// incoming edge. A loop's self-edge contributes no new definition.
+fn copy_through_phis(p: &Program, copy: &mut HashMap<Value, Value>) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+            if !matches!(phi.reg, Reg::S(_) | Reg::Scc) || copy.contains_key(&phi.value) {
+                continue;
+            }
+            let mut sources = phi
+                .args
+                .iter()
+                .map(|&arg| copy_source(copy, arg))
+                .filter(|&source| source != phi.value);
+            if let Some(source) = sources.next() && sources.all(|other| other == source) {
+                copy.insert(phi.value, source);
+                changed = true;
+            }
+        }
+    }
 }
 
 /// As [`without_early_outs`], and also without the branches that only skip a
@@ -772,17 +840,14 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 ///
 /// `deep` looks closer at what the code after the branch can see. A scalar the region moves
 /// away and back (the compiler parks scalars in VGPR lanes around a branch and takes them
-/// back before the join, `unspill`) is the value it copies; a join nothing reads shows no
+/// back before the join, `unspill`) is the value it copies, as is a join
+/// with the same source on every edge. A join nothing reads shows no
 /// one the difference (a restore of EXEC that the next one overwrites reads nothing); and
 /// the join may have other ways in (an inner branch that ends together with an outer one).
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
     let mut copy: std::collections::HashMap<Value, Value> = Default::default();
@@ -831,12 +896,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         }
     }
-    let root = |mut v: Value| {
-        while deep && let Some(&c) = copy.get(&v) {
-            v = c;
-        }
-        v
-    };
+    if deep {
+        copy_through_phis(p, &mut copy);
+    }
+    let root = |v| if deep { copy_source(&copy, v) } else { v };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
@@ -893,12 +956,14 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
         };
-        if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
-            continue;
-        }
-        if ends(taken) || skipped(b, taken, not_taken).is_some() {
+        let next = early_out_continuation(p, b).or_else(|| {
+            (p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+                && skipped(b, taken, not_taken).is_some())
+                .then_some(not_taken)
+        });
+        if let Some(next) = next {
             blocks[b].insts.pop();
-            blocks[b].exit = Exit::Jump(not_taken);
+            blocks[b].exit = Exit::Jump(next);
             any = true;
         }
     }
@@ -1735,6 +1800,70 @@ mod tests {
             .iter()
             .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
             .count()
+    }
+
+    /// The empty-EXEC path uses a PC-relative jump beyond the body.
+    fn far_early_out(jump_prefix: &[u32], at_target: &[u32]) -> Program {
+        let body = [0x7E02_0281, S_ENDPGM]; // v_mov_b32 v1, 1; s_endpgm
+        let jump = [
+            0xBE8E_1F00, // s_getpc_b64 s[14:15]
+            0x800E_FF0E,
+            4 * (4 + body.len() as u32), // s_add_u32 s14, s14, offset
+            0x820F_800F, // s_addc_u32 s15, s15, 0
+            0xBE80_200E, // s_setpc_b64 s[14:15]
+        ];
+        let mut words = vec![
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF89_0000 | (jump_prefix.len() + jump.len()) as u32, // s_cbranch_execnz
+        ];
+        words.extend_from_slice(jump_prefix);
+        words.extend_from_slice(&jump);
+        words.extend_from_slice(&body);
+        words.extend_from_slice(at_target);
+        words.push(S_ENDPGM);
+        build_words(&words, true)
+    }
+
+    #[test]
+    fn a_far_jump_with_empty_exec_can_leave_out_the_early_exit() {
+        let p = far_early_out(&[], &[]);
+        assert_eq!(p.blocks[0].insts.last().unwrap().name(), "s_cbranch_execnz");
+        let Exit::Branch { taken, .. } = p.blocks[0].exit else { panic!("expected a branch") };
+        for rewritten in [without_early_outs(&p), without_skips(&p, false), without_skips(&p, true)] {
+            assert_eq!(rewritten.expect("can reconverge").blocks[0].exit, Exit::Jump(taken));
+        }
+    }
+
+    #[test]
+    fn a_far_jump_with_work_on_its_path_keeps_the_early_exit() {
+        let mov = [0xBE94_0385]; // s_mov_b32 s20, 5
+        let barrier = [0xBF8A_0000]; // s_barrier
+        for p in [far_early_out(&mov, &[]), far_early_out(&[], &mov), far_early_out(&[], &barrier)] {
+            assert!(without_early_outs(&p).is_none());
+            assert!(without_skips(&p, true).is_none());
+        }
+    }
+
+    #[test]
+    fn a_skip_can_reconverge_when_an_inner_join_preserves_its_scalar() {
+        // Save the scalar, branch, then restore it from the joined value.
+        let body = |write| [
+            0xBE96_0314, // s_mov_b32 s22, s20
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0xBF85_0002, // s_cbranch_scc1 to the second arm
+            write,
+            0xBF82_0001, // s_branch to the join
+            0xBE98_0382, // s_mov_b32 s24, 2
+            0xBE94_0316, // s_mov_b32 s20, s22
+        ];
+        let read = [0x7E02_0214]; // v_mov_b32 v1, s20
+        let preserved = skip(&body(0xBE96_0314), &read); // s_mov_b32 s22, s20
+        assert!(without_skips(&preserved, false).is_none());
+        assert_eq!(skips(&without_skips(&preserved, true).expect("scalar preserved")), 0);
+
+        let changed = skip(&body(0xBE96_0387), &read); // s_mov_b32 s22, 7
+        assert!(without_skips(&changed, true).is_none());
     }
 
     #[test]

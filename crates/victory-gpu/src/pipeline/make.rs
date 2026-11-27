@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline, TargetFormats};
+use crate::host::profile::{self, Stage};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -37,6 +38,7 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    done: (Mutex<()>, Condvar),
     /// Other color-target layouts used with the same title pipeline.
     next_variant: OnceLock<Arc<Pending>>,
     /// What identifies it across runs (shader containers and state), and
@@ -48,14 +50,33 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    input_miss_logged: AtomicBool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
 }
 
-fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
-    shaders
-        .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+pub(super) struct ComputeUses {
+    ray_resolve: bool,
+    activate_rays: bool,
+    color_grade_lut: bool,
+}
+
+impl ComputeUses {
+    fn of(bytes: &[u8]) -> Self {
+        let has = |name: &[u8]| bytes.windows(name.len()).any(|word| word == name);
+        Self {
+            ray_resolve: has(b"CS_RaytracingResolve"),
+            activate_rays: has(b"CS_ScreenProbes_ActivateRays"),
+            color_grade_lut: has(b"CS_BakeACESWithGamutCompressLUT"),
+        }
+    }
+}
+
+fn compute_uses(shaders: &[Arc<Shader>]) -> impl Iterator<Item = &ComputeUses> {
+    shaders.iter().filter(|s| s.stage == "compute").map(|s| {
+        // Several title PSOs can share a container. Scan its bytes once.
+        s.compute_uses.get_or_init(|| ComputeUses::of(&s.container))
+    })
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -69,7 +90,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         // clogging the cold compiler queue; skip unless VICTORY_RT_RESOLVE=1.
         std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
     });
-    if skip_rt && named(shaders, b"CS_RaytracingResolve") {
+    if skip_rt && compute_uses(shaders).any(|uses| uses.ray_resolve) {
         return Some("shades ray-tracing hits without BVH, left out");
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
@@ -80,7 +101,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         }
         std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
     });
-    if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
+    if skip_activate && compute_uses(shaders).any(|uses| uses.activate_rays) {
         return Some("ray activation shader without BVH, left out");
     }
     None
@@ -99,7 +120,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
-    })
+    }) || compute_uses(shaders).any(|uses| uses.color_grade_lut)
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -124,12 +145,14 @@ impl Pending {
         Pending {
             screen,
             scene_input,
+            input_miss_logged: AtomicBool::new(false),
             left_out,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            done: (Mutex::new(()), Condvar::new()),
             next_variant: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -144,10 +167,12 @@ impl Pending {
         self.made.get_or_init(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            let elapsed = began.elapsed();
+            super::library::note_time(&self.key, elapsed.as_millis() as u64);
+            profile::add(Stage::Pipeline, elapsed);
             made
         });
-        let (lock, done) = &DONE;
+        let (lock, done) = &self.done;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
@@ -181,9 +206,6 @@ pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     hashes.join("+")
 }
-
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -236,7 +258,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    let result = p.made.get().and_then(Option::as_ref);
+    if result.is_none() && p.scene_input && profile::on()
+        && !p.input_miss_logged.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!(
+            frame = crate::frame::current(),
+            shaders = ?p.shaders,
+            pending = p.made.get().is_none(),
+            "a render input pipeline was unavailable at first use"
+        );
+    }
+    result
 }
 
 /// Make the host PSO for the formats actually bound to this draw.
@@ -332,7 +365,7 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, done) = &p.done;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -342,7 +375,9 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    profile::add(Stage::PipelineWait, elapsed);
+    let waited = elapsed.min(left);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -592,6 +627,16 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_color_lut_bake_gets_the_screen_priority() {
+        let lut = super::super::shader("compute", b"synthetic CS_BakeACESWithGamutCompressLUT bytecode");
+        let p = Pending::new(vec![lut], None);
+        assert!(p.scene_input && p.screen);
+        assert!(p.left_out.is_none());
+        let ordinary = super::super::shader("compute", b"synthetic ordinary compute bytecode");
+        assert!(!Pending::new(vec![ordinary], None).scene_input);
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {

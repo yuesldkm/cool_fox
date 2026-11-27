@@ -781,6 +781,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        let _recording = crate::host::profile::measure(crate::host::profile::Stage::Barrier);
         if count > 0 {
             with_state(this, |_, state| state.synced());
         }
@@ -2151,6 +2152,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        let _recording = crate::host::profile::measure(crate::host::profile::Stage::Barrier);
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
