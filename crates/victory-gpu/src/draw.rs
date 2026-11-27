@@ -2344,6 +2344,7 @@ impl State {
         let inputs = host.texture_slots_for_bake(heap, &sources, frame);
         let queued = inputs.len();
         if is_bake || !inputs.is_empty() {
+            let _timed = crate::host::profile::measure(crate::host::profile::Stage::BakeUpload);
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
             let gpu = crate::host::host();
