@@ -22,6 +22,11 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+fn split_tile_dispatches() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DISPATCH_SPLIT").is_none_or(|v| v != "0"))
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
@@ -58,6 +63,9 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
+        // A split shader reads a root constant the original shader has no
+        // use for. Compare the two versions without sharing translations.
+        bytes.push(u8::from(split_tile_dispatches()));
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
@@ -123,8 +131,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8], hash: &str) -> Result<HostShader, String> {
     // These shaders each process a list of independent 8x4 screen tiles.
     // The counts exceed the D3D12 limit on a host with 32-lane waves.
-    let with_base = victory_shader::emit::host_settings()[0] == 32
-        && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4");
+    let with_base = tile_dispatch_base(hash, victory_shader::emit::host_settings()[0], split_tile_dispatches());
     let translate = move |c: &[u8]| {
         let emit = if with_base { victory_shader::emit::translate_with_dispatch_base } else { victory_shader::emit::translate };
         emit(c).map_err(|e| e.to_string())
@@ -133,6 +140,20 @@ pub(crate) fn host_shader(container: &[u8], hash: &str) -> Result<HostShader, St
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }
+}
+
+fn tile_dispatch_base(hash: &str, wave: u32, enabled: bool) -> bool {
+    enabled && wave == 32 && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4")
+}
+
+#[test]
+fn disabling_dispatch_split_also_selects_the_original_shader() {
+    for hash in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
+        assert!(!tile_dispatch_base(hash, 32, false));
+        assert!(tile_dispatch_base(hash, 32, true));
+        assert!(!tile_dispatch_base(hash, 64, true));
+    }
+    assert!(!tile_dispatch_base("other", 32, true));
 }
 
 /// The cache entry's converter: the build and the container in, the

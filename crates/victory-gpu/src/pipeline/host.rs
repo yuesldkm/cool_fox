@@ -693,9 +693,6 @@ impl HostPipeline {
                 let (param, _) = stage.user_data?;
                 let base = RootType::Other(victory_shader::emit::USER_DISPATCH_GROUP_BASE);
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?.index;
-                if std::env::var_os("VICTORY_DISPATCH_SPLIT").is_some_and(|v| v == "0") {
-                    return None;
-                }
                 match crate::indirect::tile_signature(&host.device, &root, param, word) {
                     Ok(signature) => Some(signature),
                     Err(error) => {
