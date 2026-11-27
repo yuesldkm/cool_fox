@@ -83,6 +83,12 @@ enum Set {
     Constant(f32),
 }
 
+impl Set {
+    fn uses_cached_radiance(self) -> bool {
+        matches!(self, Self::Estimate(_))
+    }
+}
+
 fn parse(set: &str) -> Set {
     let set = set.trim();
     let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
@@ -443,11 +449,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
+    let mode = set();
+    let (level, constant) = match mode {
         Set::Off => return false,
         Set::Estimate(level) => (level, 0.0f32),
         Set::Constant(level) => (0.0, level),
     };
+    if role == Role::Radiance && !mode.uses_cached_radiance() {
+        // The constant resolve reads neither the cells nor their mean.
+        // Keep the synchronization after the guest's radiance dispatch.
+        uav_barrier(&list.list);
+        return false;
+    }
     if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
@@ -523,6 +536,13 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn only_the_estimated_light_uses_cached_radiance() {
+        assert!(parse("0.8").uses_cached_radiance());
+        assert!(!parse("constant:0.8").uses_cached_radiance());
+        assert!(!parse("off").uses_cached_radiance());
     }
 
     #[test]
