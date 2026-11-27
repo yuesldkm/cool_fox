@@ -12,7 +12,7 @@ if not exist "%runner%" (
   echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
   exit /b 2
 )
-set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto-v2"
 set "VICTORY_AMBIENT_AIR=1.5"
 set "VICTORY_AMBIENT=0.8"
 set "VICTORY_TEXTURE_NO_WAIT=1"
