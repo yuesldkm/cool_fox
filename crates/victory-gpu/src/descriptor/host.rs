@@ -976,6 +976,22 @@ impl TextureQueue {
         self.slots.remove(&index);
     }
 
+    /// An immediate draw consumes these slots even if the streaming queue
+    /// held them back. A visible slot with just a scheduled fingerprint
+    /// check can keep its place. A missing view needs a fresh attempt.
+    fn bake_inputs(&mut self, requested: &[(u32, bool)], frame: u64) -> Vec<(u32, u64)> {
+        let mut inputs = Vec::new();
+        for &(index, missing) in requested {
+            if missing && self.slots.get(&index).is_none_or(|w| w.checked.2 != 0) {
+                self.written(index, frame, frame, false);
+            }
+            if let Some(w) = self.slots.get(&index).filter(|w| w.checked.2 == 0) {
+                inputs.push((index, w.write));
+            }
+        }
+        inputs
+    }
+
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
     /// - first the ones looked at before (their memory was not mapped, or
@@ -1823,6 +1839,16 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+    }
+
+    pub(crate) fn texture_slots_for_bake(&self, heap: &super::Heap, indices: &[u32], frame: u64) -> Vec<(u32, u64)> {
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        let requested: Vec<_> = indices.iter().filter_map(|&index| {
+            heap.handle(index).map(|handle| (index, !self.texture_slot_made_from(index, handle)))
+        }).collect();
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).bake_inputs(&requested, frame)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -3637,6 +3663,24 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     ))
 }
 
+/// A structured SRV used to inspect title records on the CPU. Match the
+/// bound view's stride as well as the stride declared by the shader.
+pub(crate) fn structured_buffer_range(view: &View, stride: u32) -> Option<(u64, u64)> {
+    let words = match view {
+        View::Shader(_, Some(desc)) => desc,
+        View::Placed(false, resource, desc) if resource[0] == 1 => desc[..10].try_into().ok()?,
+        _ => return None,
+    };
+    let desc = srv_desc(words);
+    // SAFETY: the verified SRV dimension selects this union member.
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER
+        || unsafe { desc.Anonymous.Buffer.StructureByteStride } != stride
+    {
+        return None;
+    }
+    buffer_range(view)
+}
+
 /// The address a shader finds in a descriptor of title memory: where a
 /// buffer view starts, or the ray-tracing structure of a structure's view
 /// (no resource: the view's description holds the address, and the shader
@@ -5428,6 +5472,21 @@ mod tests {
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    #[test]
+    fn immediate_bake_inputs_can_use_held_and_unmirrored_views() {
+        let mut queue = TextureQueue::default();
+        queue.written(4, 1, 100, false);
+        let held = queue.writes;
+        queue.hold(4, held, 200);
+        queue.written(8, 1, 100, false);
+        queue.recheck(8, queue.writes, 100, (4096, 8192), 123, 0, 1);
+
+        let inputs = queue.bake_inputs(&[(4, true), (8, false), (9, true)], 2);
+        assert_eq!(inputs, [(4, held), (9, queue.writes)]);
+        assert_eq!(queue.due(2, 10), [inputs[1]]);
+        assert_eq!(queue.checked(8).unwrap().2, 123);
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();

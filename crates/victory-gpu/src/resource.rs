@@ -1774,6 +1774,14 @@ pub(crate) fn room_lately() -> bool {
     room
 }
 
+/// Headroom for inputs of an immediate texture bake. These draws cannot
+/// retry their output next frame. Use the actual DXGI usage, leaving five
+/// percent of its budget free for the driver and other work.
+#[cfg(windows)]
+pub(crate) fn bake_headroom(memory: Option<[u64; 4]>) -> u64 {
+    memory.map_or(0, |[budget, used, ..]| (budget - budget.div_ceil(20)).saturating_sub(used))
+}
+
 /// The share of the card's budget, in percent, up to which host copies of
 /// textures picked by index are made ([`room`]): 90 unless
 /// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). At 90 about a
@@ -2607,11 +2615,13 @@ impl OnDemand {
     /// Held levels get tiles only while the card has room ([`room`]).
     /// Returns whether a level is still without its tiles: the caller
     /// records the upload again later.
-    pub(crate) fn uploaded(&self, held: u32, memory: u64) -> bool {
+    pub(crate) fn uploaded(&self, held: u32, memory: u64, bake_bytes: u64) -> bool {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
+        let budget = crate::host::host().and_then(|h| h.video_memory());
+        let room = room(budget) || bake_bytes != 0 && bake_headroom(budget) >= bake_bytes;
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room);
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }
@@ -2638,6 +2648,12 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     }
     let r = resource(this);
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+}
+
+#[cfg(windows)]
+pub(crate) fn title_texture_bytes(this: This) -> Option<u64> {
+    let (_, desc) = texture_memory(this)?;
+    footprint(&desc).map(|info| info.size)
 }
 
 /// A buffer's host memory and size; `None` for textures.

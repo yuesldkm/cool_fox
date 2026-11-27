@@ -661,6 +661,9 @@ pub(crate) fn upload(list: &HostList, resource: This, _texture: &ID3D12Resource)
 thread_local! {
     /// The thread records uploads for a draw that bakes from them.
     pub(crate) static BAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bytes admitted for this bake input alone. Captured with the copy
+    /// so tile allocation can recheck the DXGI budget at submission.
+    pub(crate) static BAKE_SOURCE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The thread records the upload of a texture picked by index, of which
     /// that many bytes were found mapped just now (`u64::MAX`: not asked).
     pub(crate) static PICKING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -869,9 +872,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_host(move || noted.note_held());
         return;
     };
+    let bake_bytes = BAKE_SOURCE_BYTES.get();
     list.defer_texture(staging.clone());
     list.defer_host(move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64, bake_bytes);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
         // upload: its slots are made due again by the texture pass.

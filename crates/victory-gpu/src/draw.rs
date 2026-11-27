@@ -24,6 +24,8 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+pub(crate) mod bake;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -235,6 +237,8 @@ static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(N
 struct BakeSync {
     publish: Vec<(u32, u64, u64)>,
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    inputs: Vec<(u32, u64)>,
+    only_inputs: bool,
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -2305,6 +2309,11 @@ impl State {
             return;
         }
         let is_bake = bake_ms > 0 && self.is_bake_draw(p);
+        let tables = if bake_ms > 0 && bake::allowance() != 0 {
+            p.stages.iter().find_map(|s| s.translated().bake_tables)
+        } else {
+            None
+        };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
@@ -2316,7 +2325,7 @@ impl State {
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
-        if !is_bake && !(first && early_ms > 0) {
+        if !is_bake && tables.is_none() && !(first && early_ms > 0) {
             return;
         }
         let Some(heap) = self
@@ -2331,7 +2340,10 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
-        if is_bake {
+        let sources = tables.and_then(|tables| tables.sources(self, heap, host.count())).unwrap_or_default();
+        let inputs = host.texture_slots_for_bake(heap, &sources, frame);
+        let queued = inputs.len();
+        if is_bake || !inputs.is_empty() {
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
             let gpu = crate::host::host();
@@ -2345,11 +2357,13 @@ impl State {
             }
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
-                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                let mut sync = BakeSync {
+                    publish: Vec::new(), keep: Vec::new(), inputs: Vec::new(), only_inputs: false,
+                };
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-                let run_pass = left > 0
+                let run_pass = is_bake && left > 0
                     && (first
                         || !exact
                         || {
@@ -2371,7 +2385,11 @@ impl State {
                         );
                     }
                     BAKE_SERVED.store(0, Ordering::Relaxed);
-                    PASS_BUDGET.set(Some((left, 2 << 30, true)));
+                }
+                if run_pass || !inputs.is_empty() {
+                    sync.inputs = inputs;
+                    sync.only_inputs = !run_pass;
+                    PASS_BUDGET.set(Some(if run_pass { (left, 2 << 30, true) } else { (0, 0, true) }));
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     PASS_BUDGET.set(None);
                 }
@@ -2389,10 +2407,25 @@ impl State {
                 host.texture_views_remade();
                 host.texture_slots_flip();
                 drop(sync.keep);
+                if queued != 0 {
+                    static BAKES: AtomicU64 = AtomicU64::new(0);
+                    let n = BAKES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        let missing = sources.iter().filter(|&&index| {
+                            heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle))
+                        }).count();
+                        tracing::info!(target: "victory_gpu::bake_sources", frame, bakes = n,
+                            pipeline = p.name, sources = sources.len(), queued, missing,
+                            "decoration bake source views after synchronous upload");
+                    }
+                }
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                return;
+            }
+            if !is_bake {
                 return;
             }
             // Fallback when no host GPU list can be created (e.g. headless tests).
@@ -2531,6 +2564,7 @@ impl State {
         }
         let _timed = crate::host::profile::measure(crate::host::profile::Stage::TextureQueue);
         let memory = crate::host::host().and_then(|h| h.video_memory());
+        let only_inputs = sync.as_ref().is_some_and(|bake| bake.only_inputs);
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2597,24 +2631,33 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census) = if only_inputs {
+            (Vec::new(), [0; 5])
+        } else {
+            host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 })
+        };
         // (Those that are due later after all that are due.)
         let on_time = due.len();
-        if baking {
+        if baking && !only_inputs {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
             let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
-        HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
-        for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
-            count.store(now, Ordering::Relaxed);
+        if !only_inputs {
+            HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+            for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
+                count.store(now, Ordering::Relaxed);
+            }
+            // Where the card's memory is, and what the due slots would need.
+            Self::card_accounting(heap, host, frame, room);
         }
-        // Where the card's memory is, and what the due slots would need
-        // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
-        // room, and every five seconds after it).
-        Self::card_accounting(heap, host, frame, room);
+        let inputs = sync.as_deref_mut().map_or_else(Vec::new, |bake| std::mem::take(&mut bake.inputs));
+        if !inputs.is_empty() {
+            due.retain(|&(index, _)| inputs.binary_search_by_key(&index, |&(i, _)| i).is_err());
+        }
+        let mut input_room = if inputs.is_empty() { 0 } else { bake::allowance().min(crate::resource::bake_headroom(memory)) };
         // The frames in about four seconds, between 16 and 256: how long a
         // slot with nothing to upload waits at most for its next look. In
         // frames alone it was 120: four minutes at the opening cutscene's
@@ -2678,8 +2721,21 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
-        for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+        for (position, (index, write)) in inputs.iter().copied().chain(due).enumerate() {
+            let source_bytes = if position < inputs.len() {
+                heap.handle(index).and_then(crate::descriptor::view)
+                    .as_ref().and_then(bake::texture_bytes)
+                    .and_then(|n| n.max(1).checked_next_multiple_of(64 << 10))
+                    .filter(|&bytes| bytes <= input_room)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let named = source_bytes != 0;
+            if only_inputs && !named {
+                continue;
+            }
+            if !named && (SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span) {
                 served = false;
                 break;
             }
@@ -2761,7 +2817,9 @@ impl State {
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    if mapped <= host.texture_slot_mapped(index)
+                        && !(named && heap.handle(index).is_some_and(|h| !host.texture_slot_made_from(index, h)))
+                    {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
@@ -2796,7 +2854,7 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            if !room && !named {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
@@ -2861,6 +2919,9 @@ impl State {
                     let _ = host.mirror(index, handle, true);
                 }
             };
+            // Charge conservatively before creating the host texture. A
+            // placed source may need a host copy even to reuse staged data.
+            input_room -= source_bytes;
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
             if crate::residency::upload_refused() {
                 served = false;
@@ -2956,7 +3017,13 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                if named {
+                    crate::texture::BAKE_SOURCE_BYTES.set(source_bytes);
+                }
                 readable(list, sampled.kind, view);
+                if named {
+                    crate::texture::BAKE_SOURCE_BYTES.set(0);
+                }
                 crate::texture::PICKING.set(None);
             }
             // A failed or deferred staging allocation leaves this slot due.

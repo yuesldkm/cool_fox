@@ -135,6 +135,7 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     pub(crate) tables: crate::draw::TablePlan,
+    pub(crate) bake_tables: Option<crate::draw::bake::Tables>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
@@ -229,11 +230,17 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let bake_tables = if host.stage == HwStage::Ps {
+        crate::draw::bake::Tables::from_resources(&used)
+    } else {
+        None
+    };
     Ok(Translated {
         host,
         threads,
         used,
         tables,
+        bake_tables,
         stores,
         stores_by_address,
         picks: Default::default(),
