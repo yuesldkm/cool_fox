@@ -3176,7 +3176,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_compute_drop(self.pipeline as This, "dispatch");
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
@@ -3197,7 +3197,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
-                crate::pipeline::note_drop(self.pipeline as This);
+                crate::pipeline::note_compute_drop(self.pipeline as This, "dispatch");
                 self.list_dropped_roots([x, y, z]);
             }
             return;
@@ -4267,30 +4267,34 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         let _recording = crate::host::profile::measure(crate::host::profile::Stage::Recording);
+        const DRAW: u32 = 0;
+        const INDEXED: u32 = 1;
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
+        #[cfg(feature = "diagnostics")]
+        let note_drop = || {
+            if kind == DISPATCH {
+                crate::pipeline::note_compute_drop(self.pipeline as This, "indirect compute");
+            } else {
+                crate::pipeline::note_graphics_drop(self.pipeline as This, &self.target_formats, "indirect");
+            }
+        };
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            crate::pipeline::note_drop(self.pipeline as This);
+            note_drop();
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }
-        const DRAW: u32 = 0;
-        const INDEXED: u32 = 1;
-        const DISPATCH: u32 = 2;
-        const MESH: u32 = 10;
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = self.host_pipeline() else {
             #[cfg(feature = "diagnostics")]
-            if kind == DISPATCH {
-                crate::pipeline::note_drop(self.pipeline as This);
-            } else {
-                crate::pipeline::note_graphics_drop(self.pipeline as This, &self.target_formats, "indirect");
-            }
+            note_drop();
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256

@@ -181,10 +181,13 @@ impl Pending {
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
-#[cfg(feature = "diagnostics")]
+/// Why a pipeline produced no host pipeline. Omitted passes never enter
+/// the compilation queue.
+#[cfg(any(feature = "diagnostics", test))]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
+    if let Some(reason) = p.left_out {
+        return Some(reason.into());
+    }
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
@@ -673,6 +676,14 @@ mod tests {
         assert!(p.left_out.is_none());
         let ordinary = super::super::shader("compute", b"synthetic ordinary compute bytecode");
         assert!(!Pending::new(vec![ordinary], None).scene_input);
+    }
+
+    #[test]
+    fn an_omitted_pipeline_is_reported_with_its_skip_reason() {
+        let mut p = Pending::new(Vec::new(), None);
+        assert_eq!(missing(&p).as_deref(), Some("being made"));
+        p.left_out = Some("ray activation shader without BVH, left out");
+        assert_eq!(missing(&p).as_deref(), p.left_out);
     }
 
     #[test]
