@@ -1060,7 +1060,9 @@ mod tests {
             }
             // From an address inside a page, as textures are packed.
             let mut out = vec![0x77u8; SIZE - 0x300];
-            assert_eq!(super::read_there(at.add(0x300), &mut out), 0x1_1000 - 0x300 + 0x1_0000);
+            let mut copied = Vec::new();
+            assert_eq!(super::read_there(at.add(0x300), &mut out, Some(&mut copied)), 0x1_1000 - 0x300 + 0x1_0000);
+            assert_eq!(copied, [0..0x1_1000 - 0x300, 0x3_0000 - 0x300..0x4_0000 - 0x300]);
             for (i, &b) in out.iter().enumerate() {
                 let from = i + 0x300;
                 let there = from < 0x1_1000 || (0x3_0000..0x4_0000).contains(&from);
@@ -1068,11 +1070,13 @@ mod tests {
             }
             // All there: one read.
             let mut out = vec![0x77u8; 0x1_0000];
-            assert_eq!(super::read_there(at.add(0x1000), &mut out), 0x1_0000);
+            assert_eq!(super::read_there(at.add(0x1000), &mut out, Some(&mut copied)), 0x1_0000);
+            assert_eq!(copied, [0..0x1_0000]);
             assert!(out.iter().all(|&b| b == 0x5a));
             // Nothing there.
             let mut out = vec![0x77u8; 0x1_0000];
-            assert_eq!(super::read_there(at.add(0x5_0000), &mut out), 0);
+            assert_eq!(super::read_there(at.add(0x5_0000), &mut out, Some(&mut copied)), 0);
+            assert!(copied.is_empty());
             assert!(out.iter().all(|&b| b == 0));
             assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
         }
@@ -8414,40 +8418,49 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 }
 
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
-/// zeros for the rest; returns how many bytes were there. Safe while the
-/// runtime remaps title memory (the kernel, or a copy that takes the fault,
-/// reads). What the runtime's record says is mapped is read in one go each,
-/// and by pieces where that fails; memory it has no record of by pieces.
-pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
+/// zeros for the rest. Returns the byte count and optionally records the
+/// ranges actually copied, relative to `src`. Safe during a remap: the
+/// kernel or fault-handling copy does the reading. Try the known mapped
+/// runs first, then read the pieces of a run whose whole read failed.
+pub(crate) fn read_there(src: *const u8, dst: &mut [u8], mut copied: Option<&mut Vec<std::ops::Range<usize>>>) -> usize {
     dst.fill(0);
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
+    if let Some(ranges) = &mut copied {
+        ranges.clear();
+    }
+    let mut read_piece = |at: usize, piece: &mut [u8]| {
+        if !read_into(at as *const u8, piece) {
+            // A failed read may still have written its first pages.
+            piece.fill(0);
+            return false;
+        }
+        got += piece.len();
+        if let Some(ranges) = &mut copied {
+            let from = at - start;
+            let end = from + piece.len();
+            if let Some(previous) = ranges.last_mut() && previous.end == from {
+                previous.end = end;
+            } else {
+                ranges.push(from..end);
+            }
+        }
+        true
+    };
     let mut runs = crate::inplace::shown_runs(start, len);
     if runs.is_empty() {
         runs.push((start, len));
     }
     for (at, n) in runs {
-        let piece = &mut dst[at - start..at - start + n];
-        if read_into(at as *const u8, piece) {
-            got += n;
+        if read_piece(at, &mut dst[at - start..at - start + n]) {
             continue;
         }
-        // (What failed may have written its first pages.)
-        piece.fill(0);
         for_pieces(at, n, 64 << 10, |from, n| {
-            let piece = &mut dst[from - start..from - start + n];
-            if read_into(from as *const u8, piece) {
-                got += n;
+            if read_piece(from, &mut dst[from - start..from - start + n]) {
                 return;
             }
-            piece.fill(0);
             for_pieces(from, n, 4 << 10, |from, n| {
-                let piece = &mut dst[from - start..from - start + n];
-                if read_into(from as *const u8, piece) {
-                    got += n;
-                } else {
-                    piece.fill(0);
-                }
+                read_piece(from, &mut dst[from - start..from - start + n]);
             });
         });
     }

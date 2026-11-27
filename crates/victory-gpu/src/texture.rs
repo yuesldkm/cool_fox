@@ -112,6 +112,17 @@ struct Last {
     hot_until: u64,
 }
 
+impl Last {
+    /// A full read can initialize more mip levels even when the additional
+    /// bytes are all zero and the digest matches an earlier partial read.
+    fn complete_read_changed(&mut self, hash: Digest) -> bool {
+        let incomplete = self.partial.take().is_some();
+        let changed = incomplete || self.hash != Some(hash);
+        self.hash = Some(hash);
+        changed
+    }
+}
+
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
@@ -1171,38 +1182,16 @@ impl Staging {
         [self.judged[0].load(Relaxed), self.judged[1].load(Relaxed)]
     }
 
-    /// Levels on demand: the levels that are the title's now, a bit a
-    /// level. A level is held if no view starts above it, its bytes end
-    /// before the next texture starts, and all of them are mapped. The
-    /// smallest levels share the texture's first block and are held
-    /// together. (The console layout: that block first, then the other
-    /// levels from the smallest up, level 0 last:
-    /// `victory_formats::texture::Layout`.) A texture this cannot tell
-    /// the levels of holds them all.
-    fn held_levels(&self, [first, limit]: [u64; 2]) -> u32 {
-        let mips = &self.layout.mips;
-        if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
-            return u32::MAX;
-        }
-        let tail = (self.layout.first_tail_mip as usize).min(mips.len());
-        let there = |from: u64, to: u64| {
-            to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
-        };
-        let mut held = 0u32;
-        for (level, m) in mips.iter().enumerate().take(tail) {
-            let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
-            if level as u64 >= first && there(m.offset, end) {
-                held |= 1 << level;
-            }
-        }
-        if tail < mips.len() && there(0, self.layout.alignment.min(self.layout.slice_size)) {
-            for level in tail..mips.len() {
-                if level as u64 >= first {
-                    held |= 1 << level;
-                }
-            }
-        }
-        held
+    fn source_mips(&self, available: impl FnMut(std::ops::Range<usize>) -> bool) -> Option<([u64; 2], u32)> {
+        self.on_demand.then(|| {
+            let judged = self.judgement();
+            (judged, held_levels(&self.layout, judged, available))
+        })
+    }
+
+    /// The title's available mip data when its memory is held stable.
+    fn mapped_mips(&self) -> Option<([u64; 2], u32)> {
+        self.source_mips(|span| committed(self.memory.wrapping_add(span.start), span.len()))
     }
 
     /// Forgets what the staging buffer was last filled from: the next
@@ -1369,13 +1358,20 @@ impl Staging {
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
-                // The all-zero partial read leaves the current staging
-                // contents alone. Only remember bytes that were detiled;
-                // a later complete zero-filled texture must still upload.
-                if last.hash == Some(hash) || read.iter().all(|&b| b == 0) {
+                let mips = self.mapped_mips();
+                let changed = match mips {
+                    Some((_, held)) => {
+                        held != self.detiled.load(std::sync::atomic::Ordering::Relaxed)
+                            || (held != 0 && last.hash != Some(hash))
+                    }
+                    // A committed host copy has no residency mask. Keep
+                    // its contents when the partial read only brings zeros.
+                    None => last.hash != Some(hash) && read.iter().any(|&b| b != 0),
+                };
+                if !changed {
                     return false;
                 }
-                self.detile(read);
+                self.detile_mips(read, mips);
                 last.hash = Some(hash);
                 true
             });
@@ -1393,10 +1389,9 @@ impl Staging {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
+                if !last.complete_read_changed(hash) {
                     return size;
                 }
-                last.hash = Some(hash);
                 found_blind(last);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -1410,10 +1405,9 @@ impl Staging {
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
+        if !last.complete_read_changed(hash) {
             return size;
         }
-        last.hash = Some(hash);
         found_blind(last);
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
@@ -1435,9 +1429,9 @@ impl Staging {
                 return false;
             }
             let hash = digest(read);
-            if last.hash != Some(hash) {
-                last.hash = Some(hash);
-                self.detile(read);
+            if last.complete_read_changed(hash) {
+                let mips = self.source_mips(|span| span.end <= read.len());
+                self.detile_mips(read, mips);
             }
             true
         });
@@ -1465,25 +1459,37 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
         let mut there = 0;
-        let got = with_read(size, |read| {
+        let (got, missed_mip) = with_read(size, |read| {
             let mut got = 0;
+            let mut copied = Vec::new();
             for _ in 0..4 {
-                got = crate::host::read_there(self.memory, read) as u64;
+                got = crate::host::read_there(self.memory, read, self.on_demand.then_some(&mut copied)) as u64;
                 there = mapped_bytes(self.memory, size);
                 if got >= there.max(self.expected.load(Relaxed)) {
                     break;
                 }
                 crate::watch::change_over();
             }
+            let mut missed_mip = false;
             if got != 0 {
+                let mips = self.on_demand.then(|| {
+                    let judged = self.judgement();
+                    let (held, missed) = copied_mip_levels(&self.layout, judged, self.memory, &copied);
+                    missed_mip = missed;
+                    if missed {
+                        tracing::info!(target: "victory_gpu::cache_audit", bytes_read = got, bytes_requested = size,
+                            staged_mips = format_args!("{held:#x}"), "partly mapped upload missed a now-mapped mip");
+                    }
+                    (judged, held)
+                });
                 last.hash = Some(digest(read));
-                self.detile(read);
+                self.detile_mips(read, mips);
             }
-            got
+            (got, missed_mip)
         });
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
-        if got < there.max(self.expected.load(Relaxed)) {
+        if missed_mip || got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start);
@@ -1495,21 +1501,16 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.detile_mips(tiled, self.mapped_mips());
+    }
+
+    /// Copies the mips whose source bytes are available. After an unlocked
+    /// partial read, eligibility comes from that read's coverage.
+    fn detile_mips(&self, tiled: &[u8], mips: Option<([u64; 2], u32)>) {
+        use std::sync::atomic::Ordering::Relaxed;
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        // Levels on demand: which levels are the title's is judged here,
-        // once, for what the staging buffer holds from now on. The step
-        // that gives levels their memory goes by this answer.
-        let held = if self.on_demand {
-            use std::sync::atomic::Ordering::Relaxed;
-            let judged = self.judgement();
-            self.judged[0].store(judged[0], Relaxed);
-            self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
-            self.detiled.store(held, Relaxed);
-            held
-        } else {
-            u32::MAX
-        };
+        let held = mips.map_or(u32::MAX, |(_, held)| held);
+        let mut detiled = 0;
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1541,10 +1542,67 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                break;
+            }
+            if mip < 32 {
+                detiled |= 1 << mip;
+            }
+        }
+        if let Some((judged, _)) = mips {
+            self.judged[0].store(judged[0], Relaxed);
+            self.judged[1].store(judged[1], Relaxed);
+            self.detiled.store(detiled, Relaxed);
+        }
+    }
+}
+
+/// Levels owned by this view with their whole source span available.
+/// The console stores the packed tail first and the largest mip last.
+fn held_levels(
+    layout: &victory_formats::texture::Layout,
+    [first, limit]: [u64; 2],
+    mut available: impl FnMut(std::ops::Range<usize>) -> bool,
+) -> u32 {
+    let mips = &layout.mips;
+    if layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
+        return u32::MAX;
+    }
+    let tail = (layout.first_tail_mip as usize).min(mips.len());
+    let mut there = |from: u64, to: u64| to > from && to <= limit && available(from as usize..to as usize);
+    let mut held = 0;
+    for (level, mip) in mips.iter().enumerate().take(tail) {
+        let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
+        if level as u64 >= first && there(mip.offset, end) {
+            held |= 1 << level;
+        }
+    }
+    if tail < mips.len() && there(0, layout.alignment.min(layout.slice_size)) {
+        for level in tail..mips.len() {
+            if level as u64 >= first {
+                held |= 1 << level;
             }
         }
     }
+    held
+}
+
+/// A mapping can arrive between copying the bytes and checking residency.
+/// Keep those mips hidden and let the existing short-read queue retry them.
+fn copied_mip_levels(
+    layout: &victory_formats::texture::Layout,
+    judged: [u64; 2],
+    memory: *const u8,
+    copied: &[std::ops::Range<usize>],
+) -> (u32, bool) {
+    let mut missed = false;
+    let held = held_levels(layout, judged, |span| {
+        let covered = copied.iter().any(|part| part.start <= span.start && part.end >= span.end);
+        if !covered && !missed {
+            missed = committed(memory.wrapping_add(span.start), span.len());
+        }
+        covered
+    });
+    (held, missed)
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -1644,7 +1702,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     }
     let size = layout.bytes_from(from) as usize;
     with_read(size, |read| {
-        if crate::host::read_there(memory, read) == 0 {
+        if crate::host::read_there(memory, read, None) == 0 {
             return false;
         }
         digest(read) == held
@@ -1953,6 +2011,57 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    #[test]
+    fn an_unlocked_upload_hides_a_mip_mapped_after_its_read() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows_sys::Win32::System::Memory::*;
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 1024,
+            height: 1024,
+            depth: 1,
+            mips: 11,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle(9),
+        }).unwrap();
+        let fine = layout.mips[0].offset as usize;
+        let size = layout.size as usize;
+        assert!(fine > 0 && fine.is_multiple_of(4096));
+        let judgement = [0, u64::MAX];
+        // SAFETY: a private reservation. This thread maps and reads it
+        // in the order a successful concurrent remap can expose.
+        unsafe {
+            let memory = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!memory.is_null());
+            assert_eq!(VirtualAlloc(memory.cast(), fine, MEM_COMMIT, PAGE_READWRITE), memory.cast());
+            memory.write_bytes(0x3c, fine);
+            let mut bytes = vec![0xff; size];
+            let mut copied = Vec::new();
+            assert_eq!(crate::host::read_there(memory, &mut bytes, Some(&mut copied)), fine);
+            let mut last = super::Last { hash: Some(super::digest(&bytes)), partial: Some(1), ..Default::default() };
+
+            // The newly mapped page range is valid zero-valued texture data.
+            assert_eq!(VirtualAlloc(memory.add(fine).cast(), size - fine, MEM_COMMIT, PAGE_READWRITE), memory.add(fine).cast());
+            let mapped = super::held_levels(&layout, judgement, |span| {
+                super::committed(memory.add(span.start), span.len())
+            });
+            assert_ne!(mapped & 1, 0, "checking only mappings would expose mip 0 before it was copied");
+            assert_eq!(
+                super::copied_mip_levels(&layout, judgement, memory, &copied),
+                (0b11111111110, true)
+            );
+            assert_eq!(crate::host::read_there(memory, &mut bytes, Some(&mut copied)), size);
+            assert_eq!(super::copied_mip_levels(&layout, judgement, memory, &copied), (0b11111111111, false));
+            let hash = super::digest(&bytes);
+            assert_eq!(last.hash, Some(hash), "zeros are identical to the placeholder bytes");
+            assert!(last.complete_read_changed(hash), "the complete read initializes the new mip");
+            assert!(!last.complete_read_changed(hash));
+            assert_ne!(VirtualFree(memory.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
