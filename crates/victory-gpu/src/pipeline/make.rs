@@ -119,7 +119,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
-        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+        ) || crate::draw::known_bake_shader(&s.hash)
     }) || compute_uses(shaders).any(|uses| uses.color_grade_lut)
 }
 
@@ -170,6 +170,9 @@ impl Pending {
             let elapsed = began.elapsed();
             super::library::note_time(&self.key, elapsed.as_millis() as u64);
             profile::add(Stage::Pipeline, elapsed);
+            tracing::info!(target: "victory_gpu::cache_audit", pipeline = %self.key,
+                shaders = ?self.shaders, scene_input = self.scene_input, ready = made.is_some(),
+                compile_ms = elapsed.as_millis() as u64, "title pipeline result");
             made
         });
         let (lock, done) = &self.done;
@@ -342,6 +345,22 @@ fn shared_budget() -> bool {
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
+    wait_with_budget(p, frame, screen, budget);
+}
+
+fn wait_with_budget(p: &Pending, frame: u64, screen: bool, budget: Duration) {
+    static WAIT_FOR_INPUTS: OnceLock<bool> = OnceLock::new();
+    if p.scene_input && *WAIT_FOR_INPUTS.get_or_init(|| std::env::var_os("VICTORY_SCENE_INPUT_WAIT").is_none_or(|v| v != "0")) {
+        let _timed = profile::measure(Stage::PipelineWait);
+        tracing::info!(target: "victory_gpu::cache_audit", pipeline = %p.key, frame,
+            shaders = ?p.shaders, "waiting for a scene input pipeline");
+        // A once-per-scene producer cannot be retried by the next draw.
+        // The worker records success or a terminal compilation failure.
+        let (lock, done) = &p.done;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = done.wait_while(held, |_| p.made.get().is_none()).unwrap_or_else(|e| e.into_inner());
+        return;
+    }
     if budget.is_zero() {
         return;
     }
@@ -636,6 +655,27 @@ mod tests {
         assert!(p.left_out.is_none());
         let ordinary = super::super::shader("compute", b"synthetic ordinary compute bytecode");
         assert!(!Pending::new(vec![ordinary], None).scene_input);
+    }
+
+    #[test]
+    fn an_exhausted_frame_budget_does_not_drop_a_pending_scene_input() {
+        let ordinary = Pending::new(Vec::new(), None);
+        wait_with_budget(&ordinary, 1, false, Duration::ZERO);
+        assert!(ordinary.made.get().is_none());
+
+        let lut = super::super::shader("compute", b"synthetic CS_BakeACESWithGamutCompressLUT wait fixture");
+        let input = Pending::new(vec![lut], None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Deliver a terminal refusal the same way as the worker.
+                std::thread::sleep(Duration::from_millis(20));
+                let _held = input.done.0.lock().unwrap();
+                assert!(input.made.set(None).is_ok());
+                input.done.1.notify_all();
+            });
+            wait_with_budget(&input, 1, true, Duration::ZERO);
+            assert!(matches!(input.made.get(), Some(None)));
+        });
     }
 
     #[test]
